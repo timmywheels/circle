@@ -633,7 +633,7 @@ final class CanvasView: NSView, NSTextFieldDelegate, NSUserInterfaceValidations 
     // MARK: drawing
 
     override func draw(_ dirty: NSRect) {
-        NSColor.textBackgroundColor.setFill(); bounds.fill()
+        Theme.nsPaper.setFill(); bounds.fill()
 
         // Dot grid, every 24 canvas points, when it isn't too dense.
         if zoom >= 0.45 {

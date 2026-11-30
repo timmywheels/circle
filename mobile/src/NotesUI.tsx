@@ -8,7 +8,7 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
 import { store } from "./store";
-import { Block, NoteLine, isList, lineKey, parseNote, serializeNote, shortDate, shortcut, snippet } from "./notedoc";
+import { Block, NoteLine, dayID, dayKey, isList, lineKey, parseNote, serializeNote, shortDate, shortcut, snippet } from "./notedoc";
 
 export type NotesPalette = {
   dark: boolean; bg: string; text: string; body: string; dim: string; faint: string; line: string; fill: string; accent: string;
@@ -107,8 +107,16 @@ export function NoteScreen({ p, id, onClose }: { p: NotesPalette; id: string | n
 
 const BAR = "notebar";
 
-function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: () => void }) {
-  const [lines, setLines] = useState<NoteLine[]>(() => parseNote(store.rows[id]?.notes ?? ""));
+/** One page, edited line by line. In a modal (a note) it has a back button; inline (Today) it has the
+ *  date header instead and no title line. */
+function NotePage({ p, id, onClose, titled = true, header }:
+  { p: NotesPalette; id: string; onClose?: () => void; titled?: boolean; header?: React.ReactNode }) {
+  useStore();
+  const row = store.rows[id];
+  const remote = row && !row.deleted ? row.notes : "";
+  const [lines, setLines] = useState<NoteLine[]>(() => parseNote(remote, titled));
+  const lastSaved = useRef(remote);
+  const lastEdit = useRef(0);
   const [current, setCurrent] = useState<string | null>(null);
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const [kb, setKb] = useState(false);
@@ -118,8 +126,10 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const save = () => {
-    const body = serializeNote(linesRef.current);
-    if (body !== (store.rows[id]?.notes ?? "")) store.savePage(id, body);
+    const body = serializeNote(linesRef.current, titled);
+    if (body === lastSaved.current) return;
+    lastSaved.current = body;
+    store.savePage(id, body);
   };
 
   useEffect(() => {
@@ -127,9 +137,23 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
     timer.current = setTimeout(save, 400);
   }, [lines]);
 
+  // Edited on another device (synced in) while open: take it, unless you're typing.
+  useEffect(() => {
+    if (remote !== lastSaved.current && Date.now() - lastEdit.current > 2000) {
+      lastSaved.current = remote;
+      setLines(parseNote(remote, titled));
+    }
+  }, [remote]);
+
+  // Leaving (or switching days): write what's pending.
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+    if (serializeNote(linesRef.current, titled) !== lastSaved.current) save();
+  }, []);
+
   useEffect(() => {
     // A brand-new note starts with the keyboard up on the title.
-    if (!store.rows[id]?.notes) setFocusKey(lines[0].key);
+    if (titled && !store.rows[id]?.notes) setFocusKey(lines[0].key);
     const a = Keyboard.addListener("keyboardWillShow", () => setKb(true));
     const b = Keyboard.addListener("keyboardWillHide", () => setKb(false));
     return () => { a.remove(); b.remove(); };
@@ -146,14 +170,18 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
     if (timer.current) clearTimeout(timer.current);
     save();
     // A note left empty goes away.
-    if (!serializeNote(linesRef.current)) store.deletePage(id);
-    onClose();
+    if (!serializeNote(linesRef.current, titled)) store.deletePage(id);
+    onClose?.();
   };
 
-  const set = (i: number, patch: Partial<NoteLine>) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  const set = (i: number, patch: Partial<NoteLine>) => {
+    lastEdit.current = Date.now();
+    setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  };
 
   const change = (i: number, text: string) => {
     const cur = lines[i];
+    lastEdit.current = Date.now();
     if (text.includes("\n")) {
       const [head, ...rest] = text.split("\n");
       // Return on an empty checklist or bullet line ends the list.
@@ -164,7 +192,7 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
       setFocusKey(added[added.length - 1].key);
       return;
     }
-    if (i > 0 && cur.block === "body") {
+    if ((i > 0 || !titled) && cur.block === "body") {
       const s = shortcut(text);
       if (s) { set(i, { block: s.block, text: s.text }); return; }
     }
@@ -173,9 +201,10 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
 
   const backspace = (i: number) => {
     const cur = lines[i];
-    if (i === 0 || cur.text !== "") return;
+    if ((i === 0 && titled) || cur.text !== "") return;
     // An empty list line becomes plain first; an empty plain line goes away.
     if (cur.block !== "body") { set(i, { block: "body" }); return; }
+    if (i === 0) return;
     const prev = lines[i - 1];
     setLines(lines.filter((_, j) => j !== i));
     if (prev.block !== "sketch") setFocusKey(prev.key);
@@ -188,7 +217,7 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
 
   const applyBlock = (b: Block) => {
     const i = lines.findIndex((l) => l.key === current);
-    if (i <= 0) return;
+    if (i < 0 || (i === 0 && titled)) return;
     const cur = lines[i];
     const on = cur.block === b || (b === "check" && cur.block === "checked");
     set(i, { block: on ? "body" : b });
@@ -205,9 +234,10 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
 
   const updated = store.rows[id]?.updatedAt ?? Date.now();
 
+  const Shell = onClose ? SafeAreaView : View;
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: p.bg }} edges={["top", "bottom"]}>
-      <View style={ns.pageHeader}>
+    <Shell style={{ flex: 1, backgroundColor: p.bg }} edges={["top", "bottom"]}>
+      {onClose && <View style={ns.pageHeader}>
         <Pressable onPress={close} hitSlop={14} style={ns.headerBtn}>
           <Text style={{ color: p.accent, fontSize: 17 }}>‹ Notes</Text>
         </Pressable>
@@ -216,10 +246,10 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
             <Text style={{ color: p.accent, fontSize: 17, fontWeight: "600" }}>Done</Text>
           </Pressable>
         )}
-      </View>
+      </View>}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
         <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive" contentContainerStyle={{ paddingBottom: 200 }}>
-          <Text style={[ns.date, { color: p.dim }]}>{new Date(updated).toLocaleString([], { dateStyle: "long", timeStyle: "short" })}</Text>
+          {header ?? <Text style={[ns.date, { color: p.dim }]}>{new Date(updated).toLocaleString([], { dateStyle: "long", timeStyle: "short" })}</Text>}
           {lines.map((l, i) => (
             <View key={l.key} style={ns.line}>
               {(l.block === "check" || l.block === "checked") && (
@@ -246,7 +276,7 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
                   onKeyPress={({ nativeEvent }) => { if (nativeEvent.key === "Backspace") backspace(i); }}
                   onFocus={() => setCurrent(l.key)}
                   inputAccessoryViewID={BAR}
-                  placeholder={i === 0 ? "Title" : undefined}
+                  placeholder={i === 0 ? (titled ? "Title" : "Write anything…") : undefined}
                   placeholderTextColor={p.faint}
                   style={[ns.input, fontFor(l.block), { color: l.block === "checked" ? p.dim : p.text }]}
                 />
@@ -265,8 +295,48 @@ function NotePage({ p, id, onClose }: { p: NotesPalette; id: string; onClose: ()
           <BarButton p={p} label="⌄" hint="Hide keyboard" onPress={() => Keyboard.dismiss()} />
         </View>
       </InputAccessoryView>
-    </SafeAreaView>
+    </Shell>
   );
+}
+
+// MARK: today
+
+/** Home: today's page. ‹ › step through earlier days; unchecked items from earlier days come over in one tap. */
+export function TodayPage({ p }: { p: NotesPalette }) {
+  useStore();
+  const [day, setDay] = useState(() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; });
+  const [rev, setRev] = useState(0);
+  const isToday = dayKey(day) === dayKey(new Date());
+  const id = dayID(day);
+  const open = isToday ? store.openFromEarlier(dayKey(day)) : [];
+  const shift = (n: number) => {
+    const d = new Date(day); d.setDate(d.getDate() + n);
+    if (d.getTime() <= Date.now()) { Haptics.selectionAsync(); setDay(d); }
+  };
+  const header = (
+    <View style={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: 10 }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
+        <View style={{ flex: 1 }}>
+          <Text style={[ns.todayTitle, { color: p.text }]}>{isToday ? "Today" : day.toLocaleDateString([], { weekday: "long" })}</Text>
+          <Text style={{ color: p.dim, fontSize: 14, marginTop: 2 }}>
+            {day.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: "numeric" })}
+          </Text>
+        </View>
+        <Pressable onPress={() => shift(-1)} hitSlop={8} style={ns.dayBtn}><Text style={{ color: p.dim, fontSize: 26 }}>‹</Text></Pressable>
+        <Pressable onPress={() => shift(1)} disabled={isToday} hitSlop={8} style={ns.dayBtn}>
+          <Text style={{ color: isToday ? p.faint : p.dim, fontSize: 26 }}>›</Text>
+        </Pressable>
+      </View>
+      {open.length > 0 && (
+        <Pressable onPress={() => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); store.bringOver(id); setRev((r) => r + 1); }}
+                   style={[ns.carry, { backgroundColor: p.accent + "22" }]}>
+          <Text style={{ color: p.text, fontSize: 16, flex: 1 }}>{open.length} open from earlier days</Text>
+          <Text style={{ color: p.accent, fontSize: 16, fontWeight: "600" }}>Bring here</Text>
+        </Pressable>
+      )}
+    </View>
+  );
+  return <NotePage key={id + ":" + rev} p={p} id={id} titled={false} header={header} />;
 }
 
 function BarButton({ p, label, hint, onPress }: { p: NotesPalette; label: string; hint: string; onPress: () => void }) {
@@ -279,8 +349,8 @@ function BarButton({ p, label, hint, onPress }: { p: NotesPalette; label: string
 
 function fontFor(b: Block) {
   switch (b) {
-    case "title": return { fontSize: 28, fontWeight: "700" as const, lineHeight: 34 };
-    case "h1": return { fontSize: 22, fontWeight: "700" as const, lineHeight: 28, marginTop: 6 };
+    case "title": return { fontSize: 30, fontWeight: "600" as const, lineHeight: 36, fontFamily: "ui-serif" };
+    case "h1": return { fontSize: 23, fontWeight: "600" as const, lineHeight: 29, marginTop: 6, fontFamily: "ui-serif" };
     case "h2": return { fontSize: 19, fontWeight: "600" as const, lineHeight: 25, marginTop: 4 };
     default: return { fontSize: 17, lineHeight: 24 };
   }
@@ -290,8 +360,11 @@ const ns = StyleSheet.create({
   search: { marginHorizontal: 16, marginTop: 10, marginBottom: 10, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 11, fontSize: 17 },
   pill: { borderRadius: 18, paddingHorizontal: 16, paddingVertical: 8 },
   row: { paddingHorizontal: 20, paddingVertical: 13, minHeight: 66, justifyContent: "center", borderBottomWidth: StyleSheet.hairlineWidth },
-  rowTitle: { fontSize: 17, fontWeight: "600", marginBottom: 3 },
+  rowTitle: { fontSize: 18, fontWeight: "600", marginBottom: 3, fontFamily: "ui-serif" },
   rowSub: { fontSize: 15 },
+  todayTitle: { fontSize: 34, fontWeight: "600", fontFamily: "ui-serif" },
+  dayBtn: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
+  carry: { flexDirection: "row", alignItems: "center", marginTop: 14, borderRadius: 12, paddingHorizontal: 16, minHeight: 50 },
   fab: { position: "absolute", right: 22, bottom: 26, width: 62, height: 62, borderRadius: 31, alignItems: "center", justifyContent: "center",
          shadowColor: "#000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 3 } },
   fabText: { color: "white", fontSize: 34, fontWeight: "300", marginTop: -3 },

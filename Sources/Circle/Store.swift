@@ -194,10 +194,68 @@ final class Store {
 
     /// Saves a page's markdown body; its title is the first line, for lists and agents.
     func savePage(_ id: String, body: String) {
+        // A day's page exists once something is written on it (one fixed id per day, so two
+        // devices writing on the same day share one page instead of making two).
+        if byID[id] == nil || byID[id]?.deleted == true, let day = Self.dayKey(fromID: id) {
+            guard !body.isEmpty else { return }
+            var t = Todo(id: id, kind: .page, parent: "", title: Self.dayTitle(day), notes: body, sort: 0, origin: device)
+            t.repeatRule = "day:" + day
+            commit([t])
+            return
+        }
         guard var t = byID[id], !t.deleted, t.notes != body else { return }
         t.notes = body
-        t.title = Self.pageTitle(body)
+        t.title = Self.dayKey(fromID: id).map(Self.dayTitle) ?? Self.pageTitle(body)
+        if body.isEmpty && Self.dayKey(fromID: id) != nil { t.deleted = true }   // an emptied day leaves no page behind
         commit([t.touched(by: device)])
+    }
+
+    // MARK: days
+
+    static func dayKey(_ d: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
+        return String(format: "%04d%02d%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+    static func dayID(_ d: Date) -> String { "day" + dayKey(d) }
+    static func dayKey(fromID id: String) -> String? {
+        guard id.hasPrefix("day"), id.count == 11, id.dropFirst(3).allSatisfy(\.isNumber) else { return nil }
+        return String(id.dropFirst(3))
+    }
+    static func date(fromDayKey k: String) -> Date? {
+        guard k.count == 8, let y = Int(k.prefix(4)), let m = Int(k.dropFirst(4).prefix(2)), let d = Int(k.suffix(2)) else { return nil }
+        return Calendar.current.date(from: DateComponents(year: y, month: m, day: d))
+    }
+    static func dayTitle(_ k: String) -> String {
+        date(fromDayKey: k)?.formatted(.dateTime.weekday(.wide).month(.wide).day()) ?? k
+    }
+    static func isDay(_ t: Todo) -> Bool { dayKey(fromID: t.id) != nil }
+
+    /// Unchecked items on earlier days' pages (the last few weeks), newest day first.
+    func openFromEarlier(before day: String) -> [(page: String, line: String)] {
+        let cutoff = Self.dayKey(Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date())
+        var out: [(String, String)] = []
+        for p in pages.filter({ Self.dayKey(fromID: $0.id).map { $0 < day && $0 >= cutoff } ?? false })
+            .sorted(by: { $0.id > $1.id }) {
+            for l in p.notes.components(separatedBy: "\n") where l.hasPrefix("- [ ] ") && l.count > 6 { out.append((p.id, l)) }
+        }
+        return out
+    }
+
+    /// Moves those items onto `dayID`'s page (they leave the old pages, so they come over once).
+    func bringOver(to dayID: String) {
+        guard let day = Self.dayKey(fromID: dayID) else { return }
+        let items = openFromEarlier(before: day)
+        guard !items.isEmpty else { return }
+        var changes: [Todo] = []
+        for pid in Set(items.map(\.page)) {
+            guard var p = byID[pid] else { continue }
+            p.notes = p.notes.components(separatedBy: "\n").filter { !($0.hasPrefix("- [ ] ") && $0.count > 6) }.joined(separator: "\n")
+            changes.append(p.touched(by: device))
+        }
+        if !changes.isEmpty { commit(changes) }
+        let moved = items.map(\.line).joined(separator: "\n")
+        let current = byID[dayID].flatMap { $0.deleted ? nil : $0.notes } ?? ""
+        savePage(dayID, body: current.isEmpty ? moved : current + "\n" + moved)
     }
 
     static func pageTitle(_ body: String) -> String {

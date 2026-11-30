@@ -39,7 +39,7 @@ struct CircleApp: App {
                 }
             }
             CommandMenu("Format") {
-                let notes = app.place != .tasks && app.noteID != nil
+                let notes = app.place == .today || (app.place != .tasks && app.noteID != nil)
                 Button("Heading") { app.noteEditor?.toggle(.h1) }.keyboardShortcut("h", modifiers: [.command, .shift]).disabled(!notes)
                 Button("Subheading") { app.noteEditor?.toggle(.h2) }.keyboardShortcut("j", modifiers: [.command, .shift]).disabled(!notes)
                 Divider()
@@ -52,7 +52,8 @@ struct CircleApp: App {
             CommandGroup(before: .sidebar) {
                 Button(app.sidebarShown ? "Hide Sidebar" : "Show Sidebar") { app.sidebarShown.toggle() }
                     .keyboardShortcut("s", modifiers: [.command, .option])
-                Button("Notes") { app.go(.all) }
+                Button("Today") { app.go(.today) }.keyboardShortcut("t", modifiers: [.command, .option])
+                Button("All Notes") { app.go(.all) }
                 Button("Tasks") { app.go(.tasks) }
                 Divider()
             }
@@ -166,23 +167,28 @@ final class AppModel {
 
     // MARK: notes
 
-    enum Place: Hashable { case all, folder(String), tasks }
-    /// What the main area shows: notes (all, or one folder) or the task list.
-    var place: Place = AppModel.savedPlace() { didSet { UserDefaults.standard.set(Self.encode(place), forKey: "place") } }
+    enum Place: Hashable { case today, all, folder(String), tasks }
+    /// What the main area shows. Circle always opens on Today: a page ready to write on.
+    var place: Place = .today
+    /// The day Today shows (‹ › step through earlier days).
+    var day: Date = Calendar.current.startOfDay(for: Date())
     var noteID: String? = UserDefaults.standard.string(forKey: "noteID") { didSet { UserDefaults.standard.set(noteID, forKey: "noteID") } }
     var noteQuery = ""
-    var sidebarShown = true
+    /// The library (Today, notes, folders, Tasks). Hidden by default: the page comes first.
+    var sidebarShown = UserDefaults.standard.bool(forKey: "libraryShown") { didSet { UserDefaults.standard.set(sidebarShown, forKey: "libraryShown") } }
     var noteFocusToken = 0
     @ObservationIgnored weak var noteEditor: NoteEditorController?
 
-    private static func encode(_ p: Place) -> String {
-        switch p { case .all: return "all"; case .tasks: return "tasks"; case .folder(let f): return "folder:" + f }
+    func shiftDay(_ n: Int) {
+        noteEditor?.flush()
+        guard let d = Calendar.current.date(byAdding: .day, value: n, to: day), d <= Date() else { return }
+        day = Calendar.current.startOfDay(for: d)
     }
-    private static func savedPlace() -> Place {
-        let s = UserDefaults.standard.string(forKey: "place") ?? "all"
-        if s == "tasks" { return .tasks }
-        if s.hasPrefix("folder:") { return .folder(String(s.dropFirst(7))) }
-        return .all
+
+    func goToday() {
+        noteEditor?.flush()
+        day = Calendar.current.startOfDay(for: Date())
+        place = .today
     }
 
     /// The sidebar shows when asked for and there's room (narrow windows hide it).
@@ -190,6 +196,7 @@ final class AppModel {
 
     var placeTitle: String {
         switch place {
+        case .today: return "Today"
         case .all: return "All Notes"
         case .tasks: return "Tasks"
         case .folder(let f): return store.todo(f)?.title ?? "Folder"
@@ -198,7 +205,7 @@ final class AppModel {
 
     /// The notes in view (place and search), grouped by when they were last edited.
     var noteGroups: [(String, [Todo])] {
-        var ps = store.pages
+        var ps = store.pages.filter { !$0.notes.isEmpty || $0.id == noteID }
         if case .folder(let f) = place { ps = ps.filter { $0.parent == f } }
         let q = noteQuery.trimmingCharacters(in: .whitespaces).lowercased()
         if !q.isEmpty { ps = ps.filter { $0.title.lowercased().contains(q) || $0.notes.lowercased().contains(q) } }
@@ -212,7 +219,8 @@ final class AppModel {
 
     func go(_ p: Place) {
         noteEditor?.flush()
-        if p == .tasks { dropIfEmpty(noteID) }
+        if p == .tasks || p == .today { dropIfEmpty(noteID) }
+        if p == .today { day = Calendar.current.startOfDay(for: Date()) }
         place = p
         if case .folder(let f) = p, let n = store.todo(noteID), n.parent != f { noteID = nil }
         if p == .tasks { focusList() }
@@ -221,7 +229,7 @@ final class AppModel {
     func newNote() {
         noteEditor?.flush()
         dropIfEmpty(noteID)
-        if place == .tasks { place = .all }
+        if place == .tasks || place == .today { place = .all }
         var folder = ""
         if case .folder(let f) = place { folder = f }
         noteQuery = ""

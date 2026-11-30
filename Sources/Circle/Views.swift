@@ -4,7 +4,26 @@ import CircleCore
 
 @MainActor
 enum Theme {
-    static let bg = Color(nsColor: .textBackgroundColor)
+    /// Paper and ink: warm off-white in light mode, warm charcoal in dark, instead of system gray.
+    static let nsPaper = NSColor(name: nil) { a in
+        a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.110, green: 0.106, blue: 0.098, alpha: 1)
+            : NSColor(srgbRed: 0.984, green: 0.976, blue: 0.957, alpha: 1)
+    }
+    /// The library (sidebar): a shade deeper than the page.
+    static let nsShelf = NSColor(name: nil) { a in
+        a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.137, green: 0.131, blue: 0.122, alpha: 1)
+            : NSColor(srgbRed: 0.953, green: 0.941, blue: 0.914, alpha: 1)
+    }
+    static let bg = Color(nsColor: nsPaper)
+    static let shelf = Color(nsColor: nsShelf)
+    /// New York (Apple's serif) for titles and dates: the notebook voice.
+    static func serif(_ size: CGFloat, _ weight: NSFont.Weight = .semibold) -> NSFont {
+        let base = NSFont.systemFont(ofSize: size, weight: weight)
+        return base.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+    }
+    static func serifUI(_ size: CGFloat, _ weight: Font.Weight = .semibold) -> Font { .system(size: size, weight: weight, design: .serif) }
     static let line = Color.primary.opacity(0.06)
     static let selection = Color.primary.opacity(0.075)
     static let dim = Color.primary.opacity(0.38)
@@ -73,7 +92,11 @@ struct RootView: View {
                 Rectangle().fill(Theme.line).frame(width: 1)
             }
             if app.place == .tasks {
-                tasksArea
+                tasksArea.overlay(alignment: .topLeading) {
+                    if !sidebar { LibraryButton().padding(.leading, 74).padding(.top, 2) }
+                }
+            } else if app.place == .today {
+                TodayPane(leftmost: !sidebar)
             } else if narrow {
                 if app.noteID != nil, app.store.todo(app.noteID) != nil {
                     NoteEditorPane(back: true, leftmost: !sidebar)

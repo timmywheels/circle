@@ -15,10 +15,10 @@ import { vaults } from "./src/vaults";
 import { Sync, SyncState } from "./src/sync";
 import { Kind, Todo, displayTitle, glyph, isBlank, isNote, isSection } from "./src/model";
 import { formatWhen, quickTimes, syncReminders } from "./src/reminders";
-import { NoteScreen, NotesList } from "./src/NotesUI";
+import { NoteScreen, NotesList, TodayPage } from "./src/NotesUI";
 
 // Shown on the unlock screen so you can tell an over-the-air update arrived.
-const BUILD_LABEL = "v0.1.0 · update 7 (notes)" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
+const BUILD_LABEL = "v0.1.0 · update 8 (today)" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
 
 // MARK: theme
 
@@ -30,8 +30,9 @@ function usePalette() {
   const dark = useColorScheme() === "dark";
   return useMemo(() => ({
     dark,
-    bg: dark ? "#1e1e1e" : "#ffffff",
-    text: dark ? "#e8e8e8" : "#1d1d1f",
+    // Paper and ink: warm off-white, warm charcoal.
+    bg: dark ? "#1c1b19" : "#fbf9f4",
+    text: dark ? "#ece8e1" : "#1f1d1a",
     body: dark ? "rgba(232,232,232,0.72)" : "rgba(29,29,31,0.72)",
     dim: dark ? "rgba(232,232,232,0.38)" : "rgba(29,29,31,0.38)",
     faint: dark ? "rgba(232,232,232,0.22)" : "rgba(29,29,31,0.22)",
@@ -180,7 +181,7 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
   const [draft, setDraft] = useState("");
   const syncRef = useRef<Sync | null>(null);
   const [booted, setBooted] = useState(false);
-  const [tab, setTab] = useState<"notes" | "tasks">("notes");
+  const [tab, setTab] = useState<"today" | "notes" | "tasks">("today");
   const [openNote, setOpenNote] = useState<string | null>(null);
   const input = useRef<{ focus: () => void } | null>(null);
   const [vaultID, setVaultID] = useState<string | null>(null);
@@ -306,10 +307,10 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
             <Text style={{ color: p.faint, fontSize: 11 }}>▾</Text>
           </Pressable>
           <View style={[s.seg, { backgroundColor: p.fill }]}>
-            {(["notes", "tasks"] as const).map((t) => (
+            {(["today", "notes", "tasks"] as const).map((t) => (
               <Pressable key={t} onPress={() => { Haptics.selectionAsync(); setTab(t); }} hitSlop={6}
                          style={[s.segBtn, tab === t && { backgroundColor: p.bg }]}>
-                <Text style={{ color: tab === t ? p.text : p.dim, fontSize: 15, fontWeight: "600" }}>{t === "notes" ? "Notes" : "Tasks"}</Text>
+                <Text style={{ color: tab === t ? p.text : p.dim, fontSize: 15, fontWeight: "600" }}>{t === "today" ? "Today" : t === "notes" ? "Notes" : "Tasks"}</Text>
               </Pressable>
             ))}
           </View>
@@ -319,6 +320,7 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
           </Pressable>
         </View>
 
+        {tab === "today" && loaded && <TodayPage p={p} />}
         {tab === "notes" && loaded && <NotesList p={p} onOpen={setOpenNote} />}
         {(tab === "tasks" || !loaded) && <FlatList
           data={lines}
@@ -515,7 +517,7 @@ const s = StyleSheet.create({
   header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 18, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   headerTitle: { fontSize: 17, fontWeight: "600" },
   seg: { flexDirection: "row", borderRadius: 10, padding: 3 },
-  segBtn: { paddingHorizontal: 16, paddingVertical: 7, borderRadius: 8 },
+  segBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8 },
   row: { flexDirection: "row", alignItems: "center", paddingRight: 16, minHeight: 40 },
   glyphHit: { width: 26, alignItems: "center", marginRight: 8 },
   glyph: { fontSize: 15, fontFamily: MONO },

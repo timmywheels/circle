@@ -24,8 +24,8 @@ enum NoteDoc {
 
     static func font(_ b: NoteBlock) -> NSFont {
         switch b {
-        case .title: return .systemFont(ofSize: round(26 * k), weight: .bold)
-        case .h1: return .systemFont(ofSize: round(21 * k), weight: .bold)
+        case .title: return Theme.serif(round(30 * k), .semibold)
+        case .h1: return Theme.serif(round(22 * k), .semibold)
         case .h2: return .systemFont(ofSize: round(17.5 * k), weight: .semibold)
         default: return .systemFont(ofSize: round(16 * k))
         }
@@ -36,7 +36,7 @@ enum NoteDoc {
 
     static func paragraph(_ b: NoteBlock) -> NSParagraphStyle {
         let p = NSMutableParagraphStyle()
-        p.lineSpacing = 3 * k
+        p.lineSpacing = 4 * k
         switch b {
         case .title: p.paragraphSpacing = 12 * k
         case .h1: p.paragraphSpacingBefore = 10 * k; p.paragraphSpacing = 6 * k
@@ -56,15 +56,17 @@ enum NoteDoc {
 
     static let sketchLine = try! NSRegularExpression(pattern: #"^!\[sketch\]\(sketch:([A-Za-z0-9_-]+)\)\s*$"#)
 
-    static func parse(_ body: String) -> NSAttributedString {
+    static func parse(_ body: String, titled: Bool = true) -> NSAttributedString {
         let out = NSMutableAttributedString()
         let lines = body.isEmpty ? [""] : body.components(separatedBy: "\n")
         for (i, raw) in lines.enumerated() {
             var line = raw, block = NoteBlock.body
-            if i == 0 {
+            if i == 0 && titled {
                 block = .title
                 if line.hasPrefix("# ") { line.removeFirst(2) }
             } else if line.hasPrefix("- [ ] ") { block = .check; line.removeFirst(6) }
+            else if line.hasPrefix("[ ] ") { block = .check; line.removeFirst(4) }
+            else if line.hasPrefix("[] ") { block = .check; line.removeFirst(3) }
             else if line.lowercased().hasPrefix("- [x] ") { block = .checked; line.removeFirst(6) }
             else if line.hasPrefix("## ") { block = .h2; line.removeFirst(3) }
             else if line.hasPrefix("# ") { block = .h1; line.removeFirst(2) }
@@ -85,7 +87,7 @@ enum NoteDoc {
         return out
     }
 
-    static func serialize(_ ts: NSAttributedString) -> String {
+    static func serialize(_ ts: NSAttributedString, titled: Bool = true) -> String {
         let s = ts.string as NSString
         var lines: [String] = []
         var loc = 0
@@ -100,7 +102,7 @@ enum NoteDoc {
                 lines.append("![sketch](sketch:\(cell.sketchID))")
             } else {
                 let t = text.replacingOccurrences(of: "\u{FFFC}", with: "")
-                if pr.location == 0 { lines.append(t) }
+                if pr.location == 0 && titled { lines.append(t) }
                 else {
                     switch block {
                     case .check: lines.append("- [ ] " + t)
@@ -199,6 +201,11 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     private var newParagraphBlock: NoteBlock?
     private var zoomKey: CGFloat = 0
     var lastFocusToken = 0
+    /// Regular notes have a title line; a day's page doesn't (its date is shown above it).
+    private(set) var titled = true
+    /// The little ring that spreads out when a checkbox fills.
+    private var pulse: (center: NSPoint, start: Date)?
+    private var pulseTimer: Timer?
 
     init(app: AppModel) { self.app = app }
 
@@ -209,13 +216,15 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     func load(_ id: String?) {
         flush()
         noteID = id
+        titled = id.map { Store.dayKey(fromID: $0) == nil } ?? true
         zoomKey = NoteDoc.k
-        let body = app.store.todo(id)?.notes ?? ""
+        let t = app.store.todo(id)
+        let body = t?.deleted == false ? t?.notes ?? "" : ""
         lastSaved = body
         guard let tv = textView, let ts else { return }
         applying = true
-        ts.setAttributedString(NoteDoc.parse(body))
-        tv.typingAttributes = NoteDoc.attributes(body.isEmpty ? .title : .body)
+        ts.setAttributedString(NoteDoc.parse(body, titled: titled))
+        tv.typingAttributes = NoteDoc.attributes(body.isEmpty && titled ? .title : .body)
         tv.setSelectedRange(NSRange(location: body.isEmpty ? 0 : 0, length: 0))
         tv.undoManager?.removeAllActions()
         applying = false
@@ -231,7 +240,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
 
     private func saveNow() {
         guard let id = noteID, let ts else { return }
-        let body = NoteDoc.serialize(ts)
+        let body = NoteDoc.serialize(ts, titled: titled)
         guard body != lastSaved else { return }
         lastSaved = body
         app.store.savePage(id, body: body)
@@ -249,14 +258,23 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         guard let id = noteID, let tv = textView else { return }
         if NoteDoc.k != zoomKey { restyleAll(); zoomKey = NoteDoc.k }
         tv.needsDisplay = true   // sketch previews may have changed
-        let remote = app.store.todo(id)?.notes ?? ""
+        let row = app.store.todo(id)
+        let remote = row?.deleted == false ? row?.notes ?? "" : ""
         guard remote != lastSaved, Date().timeIntervalSince(lastEdit) > 2, !tv.hasMarkedText() else { return }
         let sel = tv.selectedRange()
         lastSaved = remote
         applying = true
-        ts?.setAttributedString(NoteDoc.parse(remote))
+        ts?.setAttributedString(NoteDoc.parse(remote, titled: titled))
         tv.setSelectedRange(NSRange(location: min(sel.location, ts?.length ?? 0), length: 0))
         applying = false
+    }
+
+    /// Pick up a change made outside the editor right now (e.g. items brought over from earlier days).
+    func forceReload() {
+        flush()
+        lastEdit = .distantPast
+        lastSaved = "\u{0}"
+        storeChanged()
     }
 
     func focus() {
@@ -281,7 +299,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     }
 
     private func block(at pr: NSRange) -> NoteBlock {
-        if pr.location == 0 { return .title }
+        if pr.location == 0 && titled { return .title }
         guard let ts, pr.location < ts.length else {
             return NoteBlock(rawValue: textView?.typingAttributes[.noteBlock] as? String ?? "") ?? .body
         }
@@ -362,32 +380,39 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         } else if let r = editRange {
             restyle(NSRange(location: max(0, r.location - 1), length: r.length + 1))
         }
+        let touched = editRange
         editRange = nil
-        markdownShortcuts()
+        markdownShortcuts(in: touched ?? caretParagraph ?? NSRange(location: 0, length: 0))
         scheduleSave()
         tv.needsDisplay = true
     }
 
-    /// Typing "[] ", "- ", "# " or "## " at the start of a line turns it into that, then the marker goes away.
-    private func markdownShortcuts() {
-        guard let tv = textView, let ts, let pr = caretParagraph, pr.location > 0, block(at: pr) == .body else { return }
-        let t = text(of: pr)
-        let rules: [(String, NoteBlock)] = [("- [ ] ", .check), ("[ ] ", .check), ("[] ", .check), ("- [x] ", .checked),
+    /// "[] ", "- ", "# " or "## " at the start of a line turns it into that and the marker goes away:
+    /// as you type it, and on every line of something pasted.
+    private func markdownShortcuts(in range: NSRange) {
+        guard let tv = textView, let ts else { return }
+        let rules: [(String, NoteBlock)] = [("- [ ] ", .check), ("[ ] ", .check), ("[] ", .check), ("- [x] ", .checked), ("- [X] ", .checked),
                                             ("## ", .h2), ("# ", .h1), ("- ", .bullet), ("* ", .bullet)]
-        guard let (prefix, b) = rules.first(where: { t.hasPrefix($0.0) }) else { return }
-        let len = (prefix as NSString).length
-        let caret = tv.selectedRange().location
-        guard caret >= pr.location + len else { return }
-        applying = true
-        let r = NSRange(location: pr.location, length: len)
-        if tv.shouldChangeText(in: r, replacementString: "") {
-            ts.replaceCharacters(in: r, with: "")
-            tv.didChangeText()
+        var caret = tv.selectedRange().location
+        // Last paragraph first, so earlier ranges stay valid as markers are removed.
+        for pr in paragraphs(in: range).reversed() where (pr.location > 0 || !titled) && block(at: pr) == .body {
+            let t = text(of: pr)
+            guard let (prefix, b) = rules.first(where: { t.hasPrefix($0.0) }) else { continue }
+            let len = (prefix as NSString).length
+            // While typing, only once the marker is complete (the caret is past it).
+            if caret >= pr.location && caret < pr.location + len && caret <= NSMaxRange(pr) { continue }
+            applying = true
+            let r = NSRange(location: pr.location, length: len)
+            if tv.shouldChangeText(in: r, replacementString: "") {
+                ts.replaceCharacters(in: r, with: "")
+                tv.didChangeText()
+            }
+            applying = false
+            if caret > pr.location { caret -= min(len, caret - pr.location) }
+            let npr = (ts.string as NSString).paragraphRange(for: NSRange(location: pr.location, length: 0))
+            setBlock(b, for: npr)
         }
-        applying = false
-        let npr = (ts.string as NSString).paragraphRange(for: NSRange(location: pr.location, length: 0))
-        setBlock(b, for: npr)
-        tv.setSelectedRange(NSRange(location: caret - len, length: 0))
+        tv.setSelectedRange(NSRange(location: min(caret, ts.length), length: 0))
     }
 
     func textViewDidChangeSelection(_ n: Notification) {
@@ -399,7 +424,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
 
     private func selectedParagraphs() -> [NSRange] {
         guard let tv = textView else { return [] }
-        return paragraphs(in: tv.selectedRange()).filter { $0.location > 0 }
+        return paragraphs(in: tv.selectedRange()).filter { $0.location > 0 || !titled }
     }
 
     func toggle(_ b: NoteBlock) {
@@ -503,6 +528,16 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
             let s = checkSize
             let box = NSRect(x: c.x - s / 2, y: c.y - s / 2, width: s, height: s)
             if b == .checked {
+                var box = box
+                if let pl = pulse, hypot(pl.center.x - c.x, pl.center.y - c.y) < 1 {
+                    // ○ fills to ●: a small pop and a ring spreading out.
+                    let t = CGFloat(min(1, Date().timeIntervalSince(pl.start) / 0.32))
+                    let grow = s * 0.14 * sin(.pi * t)
+                    box = box.insetBy(dx: -grow / 2, dy: -grow / 2)
+                    let ring = box.insetBy(dx: -s * 0.5 * t, dy: -s * 0.5 * t)
+                    Theme.nsAccent.withAlphaComponent(0.45 * (1 - t)).setStroke()
+                    let rp = NSBezierPath(ovalIn: ring); rp.lineWidth = 1.5; rp.stroke()
+                }
                 Theme.nsAccent.setFill()
                 NSBezierPath(ovalIn: box).fill()
                 let p = NSBezierPath()
@@ -526,6 +561,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
             guard b == .check || b == .checked, let c = markerCenter(pr, b) else { continue }
             if hypot(p.x - c.x, p.y - c.y) <= checkSize / 2 + 8 {
                 setBlock(b == .check ? .checked : .check, for: pr)
+                if b == .check { startPulse(at: c) }
                 lastEdit = Date(); scheduleSave()
                 return true
             }
@@ -533,9 +569,22 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         return false
     }
 
+    private func startPulse(at c: NSPoint) {
+        pulse = (c, Date())
+        pulseTimer?.invalidate()
+        pulseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self, let p = self.pulse, let tv = self.textView else { t.invalidate(); return }
+                let r = self.checkSize * 1.6
+                tv.setNeedsDisplay(NSRect(x: p.center.x - r, y: p.center.y - r, width: 2 * r, height: 2 * r))
+                if Date().timeIntervalSince(p.start) > 0.32 { self.pulse = nil; t.invalidate() }
+            }
+        }
+    }
+
     func updateInsets() {
         guard let tv = textView else { return }
-        let side = max(28, (tv.bounds.width - 740) / 2)
+        let side = max(23, (tv.bounds.width - 740) / 2 + 23)   // + the text container's 5pt padding = 28
         let want = NSSize(width: side, height: 18)
         if tv.textContainerInset != want { tv.textContainerInset = want }
     }
@@ -639,16 +688,22 @@ struct NotesSidebar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .trailing) {
+                Button { app.sidebarShown = false } label: { Image(systemName: "sidebar.left").font(.system(size: 14)).frame(width: 28, height: 24) }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary).help("Hide library (⌥⌘S)").padding(.trailing, 8)
+            }
             .padding(.bottom, 12)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    SidebarRow(icon: "note.text", title: "All Notes", count: s.pages.count, selected: app.place == .all) { app.go(.all) }
+                    SidebarRow(icon: "circle.dashed", title: "Today", count: 0, selected: app.place == .today) { app.go(.today) }
+                    SidebarRow(icon: "note.text", title: "All Notes", count: s.pages.filter { !$0.notes.isEmpty }.count, selected: app.place == .all) { app.go(.all) }
                     Text("Folders").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                         .padding(.top, 16).padding(.bottom, 4).padding(.leading, 12)
                     ForEach(s.folders) { f in
-                        SidebarRow(icon: "folder", title: f.title, count: s.pages.filter { $0.parent == f.id }.count,
+                        SidebarRow(icon: "folder", title: f.title, count: s.pages.filter { $0.parent == f.id && !$0.notes.isEmpty }.count,
                                    selected: app.place == .folder(f.id)) { app.go(.folder(f.id)) }
                             .contextMenu {
                                 Button("Rename Folder…") { app.renameFolderPrompt(f.id) }
@@ -673,7 +728,7 @@ struct NotesSidebar: View {
             }
             .padding(14)
         }
-        .background(VisualEffect())
+        .background(Theme.shelf)
     }
 }
 
@@ -706,11 +761,8 @@ struct NoteListPane: View {
         let groups = app.noteGroups
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                if !app.sidebarVisible {
-                    Button { app.sidebarShown = true } label: { Image(systemName: "sidebar.left").font(.system(size: 15)) }
-                        .buttonStyle(.borderless).help("Show sidebar (⌥⌘S)")
-                }
-                Text(app.placeTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                if !app.sidebarVisible { LibraryButton() }
+                Text(app.placeTitle).font(Theme.serifUI(18)).lineLimit(1)
                 Spacer()
                 Button { app.newNote() } label: { Image(systemName: "square.and.pencil").font(.system(size: 17)) }
                     .buttonStyle(.borderless).help("New note (⌘N)")
@@ -764,7 +816,7 @@ struct NoteRow: View {
     let selected: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(page.title.isEmpty ? "New Note" : page.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+            Text(page.title.isEmpty ? "New Note" : page.title).font(Theme.serifUI(15)).lineLimit(1)
             HStack(spacing: 6) {
                 Text(NoteFormat.shortDate(page.updatedAt)).foregroundStyle(.primary.opacity(0.7))
                 Text(NoteFormat.snippet(page.notes)).foregroundStyle(.secondary).lineLimit(1)
@@ -817,6 +869,7 @@ struct NoteEditorPane: View {
     @Environment(AppModel.self) private var app
     let back: Bool
     let leftmost: Bool
+    @State private var hover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -826,13 +879,10 @@ struct NoteEditorPane: View {
                         .buttonStyle(.borderless)
                 }
                 Spacer()
-                ToolButton(icon: "checklist", help: "Checklist (⇧⌘L)") { app.noteEditor?.toggle(.check) }
-                ToolButton(icon: "textformat.size", help: "Heading (⇧⌘H)") { app.noteEditor?.toggle(.h1) }
-                ToolButton(icon: "list.bullet", help: "Bulleted list (⇧⌘7)") { app.noteEditor?.toggle(.bullet) }
-                ToolButton(icon: "scribble.variable", help: "Sketch (⌘E)") { app.noteEditor?.insertSketch() }
-                ToolButton(icon: "trash", help: "Delete note") { if let id = app.noteID { app.deleteNote(id) } }
+                FormatTools(trash: true).opacity(hover ? 1 : 0.35)
             }
             .disabled(app.noteID == nil)
+            .onHover { hover = $0 }
             .padding(.leading, leftmost ? 78 : 16).padding(.trailing, 16)
             .frame(height: 46)
             .padding(.top, 4)
@@ -848,6 +898,86 @@ struct NoteEditorPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .background(Theme.bg)
+    }
+}
+
+/// Checklist, heading, list, sketch (and delete): quiet until the pointer is near.
+struct FormatTools: View {
+    @Environment(AppModel.self) private var app
+    let trash: Bool
+    var body: some View {
+        HStack(spacing: 6) {
+            ToolButton(icon: "checklist", help: "Checklist (⇧⌘L)") { app.noteEditor?.toggle(.check) }
+            ToolButton(icon: "textformat.size", help: "Heading (⇧⌘H)") { app.noteEditor?.toggle(.h1) }
+            ToolButton(icon: "list.bullet", help: "Bulleted list (⇧⌘7)") { app.noteEditor?.toggle(.bullet) }
+            ToolButton(icon: "scribble.variable", help: "Sketch (⌘E)") { app.noteEditor?.insertSketch() }
+            if trash { ToolButton(icon: "trash", help: "Delete note") { if let id = app.noteID { app.deleteNote(id) } } }
+        }
+    }
+}
+
+/// Shows or hides the library (Today, notes, folders, Tasks).
+struct LibraryButton: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        Button { app.sidebarShown.toggle() } label: { Image(systemName: "sidebar.left").font(.system(size: 15)).frame(width: 30, height: 28) }
+            .buttonStyle(.borderless).help("Library (⌥⌘S)")
+    }
+}
+
+/// Home: today's page. Write anything; yesterday's unchecked items are one click away.
+struct TodayPane: View {
+    @Environment(AppModel.self) private var app
+    let leftmost: Bool
+    @State private var hover = false
+
+    var body: some View {
+        let id = Store.dayID(app.day)
+        let isToday = Calendar.current.isDateInToday(app.day)
+        let open = isToday ? app.store.openFromEarlier(before: Store.dayKey(app.day)) : []
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if !app.sidebarVisible { LibraryButton() }
+                Spacer()
+                FormatTools(trash: false).opacity(hover ? 1 : 0.35)
+                ToolButton(icon: "square.and.pencil", help: "New note (⌘N)") { app.newNote() }
+            }
+            .onHover { hover = $0 }
+            .padding(.leading, leftmost && !app.sidebarVisible ? 78 : 16).padding(.trailing, 16)
+            .frame(height: 46).padding(.top, 4)
+
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isToday ? "Today" : app.day.formatted(.dateTime.weekday(.wide))).font(Theme.serifUI(32))
+                    Text(app.day.formatted(.dateTime.weekday(.wide).month(.wide).day().year()))
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    ToolButton(icon: "chevron.left", help: "Previous day") { app.shiftDay(-1) }
+                    if !isToday { Button("Today") { app.goToday() }.buttonStyle(.borderless) }
+                    ToolButton(icon: "chevron.right", help: "Next day") { app.shiftDay(1) }.disabled(isToday)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 28).frame(maxWidth: 740).padding(.top, 6).padding(.bottom, 4)
+
+            if !open.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "circle").foregroundStyle(Theme.accent)
+                    Text("\(open.count) open from earlier days").font(.system(size: 14))
+                    Spacer()
+                    Button("Bring them here") { app.store.bringOver(to: id); app.noteEditor?.forceReload() }
+                        .buttonStyle(.borderless).foregroundStyle(Theme.accent).font(.system(size: 14, weight: .semibold))
+                }
+                .padding(.horizontal, 14).frame(minHeight: 44)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent.opacity(0.12)))
+                .padding(.horizontal, 28).frame(maxWidth: 740).padding(.top, 8)
+            }
+
+            NoteEditor(id: id, revision: app.store.revision, focusToken: app.noteFocusToken, app: app)
         }
         .background(Theme.bg)
     }

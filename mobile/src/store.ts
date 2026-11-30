@@ -2,7 +2,7 @@
 // server cursor. Persisted as JSON in SQLite-backed key/value storage.
 import Storage from "expo-sqlite/kv-store";
 import { Todo, isSection, newID, now, wins, isBlank, isNotesKind, isTaskKind } from "./model";
-import { pageTitle } from "./notedoc";
+import { dayKey, dayKeyFromID, dayTitle, pageTitle } from "./notedoc";
 import { randomBytes } from "./random";
 
 type Saved = { rows: Record<string, Todo>; dirty: string[]; cursor: number };
@@ -198,8 +198,45 @@ class Store implements SyncTarget {
 
   savePage(id: string, body: string) {
     const t = this.rows[id];
+    const day = dayKeyFromID(id);
+    // A day's page exists once something is written on it.
+    if ((!t || t.deleted) && day) {
+      if (!body) return;
+      this.commit({
+        id, kind: "page", parent: "", title: dayTitle(day), notes: body, done: false, sort: 0,
+        createdAt: Date.now(), updatedAt: 0, deleted: false, origin: this.origin, doneAt: 0, remindAt: 0, repeatRule: "day:" + day,
+      });
+      return;
+    }
     if (!t || t.deleted || t.notes === body) return;
-    this.commit({ ...t, notes: body, title: pageTitle(body) });
+    this.commit({ ...t, notes: body, title: day ? dayTitle(day) : pageTitle(body) });
+  }
+
+  /** Unchecked items on earlier days' pages (last 30 days). */
+  openFromEarlier(before: string): { page: string; line: string }[] {
+    const c = new Date(); c.setDate(c.getDate() - 30);
+    const cutoff = dayKey(c);
+    const out: { page: string; line: string }[] = [];
+    for (const p of this.pages().filter((p) => { const k = dayKeyFromID(p.id); return !!k && k < before && k >= cutoff; })
+      .sort((a, b) => b.id.localeCompare(a.id))) {
+      for (const l of p.notes.split("\n")) if (l.startsWith("- [ ] ") && l.length > 6) out.push({ page: p.id, line: l });
+    }
+    return out;
+  }
+
+  /** Moves those items onto a day's page (they leave the old pages, so they come over once). */
+  bringOver(toDay: string) {
+    const day = dayKeyFromID(toDay);
+    if (!day) return;
+    const items = this.openFromEarlier(day);
+    if (!items.length) return;
+    for (const pid of new Set(items.map((i) => i.page))) {
+      const p = this.rows[pid];
+      if (p) this.commit({ ...p, notes: p.notes.split("\n").filter((l) => !(l.startsWith("- [ ] ") && l.length > 6)).join("\n") });
+    }
+    const cur = this.rows[toDay] && !this.rows[toDay].deleted ? this.rows[toDay].notes : "";
+    const moved = items.map((i) => i.line).join("\n");
+    this.savePage(toDay, cur ? cur + "\n" + moved : moved);
   }
 
   movePage(id: string, folder: string) {

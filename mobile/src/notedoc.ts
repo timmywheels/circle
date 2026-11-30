@@ -10,14 +10,16 @@ export const lineKey = () => "l" + Date.now().toString(36) + (n++).toString(36);
 
 export const isList = (b: Block) => b === "check" || b === "checked" || b === "bullet";
 
-export function parseNote(body: string): NoteLine[] {
+export function parseNote(body: string, titled = true): NoteLine[] {
   const raw = body ? body.split("\n") : [""];
   return raw.map((line, i): NoteLine => {
     const key = lineKey();
-    if (i === 0) return { key, block: "title", text: line.startsWith("# ") ? line.slice(2) : line };
+    if (i === 0 && titled) return { key, block: "title", text: line.startsWith("# ") ? line.slice(2) : line };
     const m = /^!\[sketch\]\(sketch:([A-Za-z0-9_-]+)\)\s*$/.exec(line);
     if (m) return { key, block: "sketch", text: "", sketch: m[1] };
     if (line.startsWith("- [ ] ")) return { key, block: "check", text: line.slice(6) };
+    if (line.startsWith("[ ] ")) return { key, block: "check", text: line.slice(4) };
+    if (line.startsWith("[] ")) return { key, block: "check", text: line.slice(3) };
     if (/^- \[x\] /i.test(line)) return { key, block: "checked", text: line.slice(6) };
     if (line.startsWith("## ")) return { key, block: "h2", text: line.slice(3) };
     if (line.startsWith("# ")) return { key, block: "h1", text: line.slice(2) };
@@ -26,9 +28,9 @@ export function parseNote(body: string): NoteLine[] {
   });
 }
 
-export function serializeNote(lines: NoteLine[]): string {
+export function serializeNote(lines: NoteLine[], titled = true): string {
   const out = lines.map((l, i) => {
-    if (i === 0) return l.text;
+    if (i === 0 && titled) return l.text;
     switch (l.block) {
       case "sketch": return `![sketch](sketch:${l.sketch})`;
       case "check": return "- [ ] " + l.text;
@@ -78,4 +80,15 @@ export function shortDate(ms: number): string {
   const days = (now.getTime() - d.getTime()) / 86400000;
   if (days < 7) return d.toLocaleDateString([], { weekday: "long" });
   return d.toLocaleDateString([], { month: "numeric", day: "numeric", year: "2-digit" });
+}
+
+// MARK: days (one page per day, with a fixed id so two devices share it)
+
+export const dayKey = (d: Date) =>
+  `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+export const dayID = (d: Date) => "day" + dayKey(d);
+export const dayKeyFromID = (id: string) => (/^day\d{8}$/.test(id) ? id.slice(3) : null);
+export function dayTitle(k: string) {
+  const d = new Date(+k.slice(0, 4), +k.slice(4, 6) - 1, +k.slice(6, 8));
+  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
 }
