@@ -5,17 +5,25 @@ public enum Kind: String, Codable, CaseIterable, Sendable {
     case mine = "todo"     // ○ ●  yours to do
     case agent             // △ ▲  handed to an agent
     case waiting = "wait"  // □ ■  waiting on something else
+    case note              //      plain text: no shape, never done, not counted
+    case sketch            // ◇    a drawing (its strokes live in notes, as JSON)
+
+    /// The todo shapes (everything but notes), in cycle order.
+    public static let shapes: [Kind] = [.mine, .agent, .waiting]
+    public var isTask: Bool { self != .note && self != .sketch }
 
     public func glyph(done: Bool) -> String {
         switch self {
         case .mine: return done ? "●" : "○"
         case .agent: return done ? "▲" : "△"
         case .waiting: return done ? "■" : "□"
+        case .note: return ""
+        case .sketch: return "◇"
         }
     }
     public var next: Kind {
-        let all = Kind.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
+        let all = Kind.shapes
+        return all[((all.firstIndex(of: self) ?? -1) + 1) % all.count]
     }
 }
 

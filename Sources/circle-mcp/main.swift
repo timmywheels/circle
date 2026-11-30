@@ -156,30 +156,65 @@ func text(_ s: String, error: Bool = false) -> [String: Any] {
 
 func line(_ t: Todo) -> String {
     let when = t.remindAt > 0 && !t.done ? "  remind " + When.long(t.remindAt, rule: t.repeatRule) : ""
-    return "\(t.glyph) \(t.id)  \(t.title)\(when)" + (t.notes.isEmpty ? "" : "\n      " + t.notes.replacingOccurrences(of: "\n", with: "\n      "))
+    let mark = t.kind == .note ? "¶" : t.isSection ? "#" : t.glyph
+    if t.kind == .sketch { return "◇ \(t.id)  \(t.title.isEmpty ? "sketch" : t.title)\n      " + describeSketch(t.notes) }
+    let title = t.isSection ? String(t.title.dropFirst(2)) : t.title
+    return "\(mark) \(t.id)  \(title)\(when)" + (t.notes.isEmpty ? "" : "\n      " + t.notes.replacingOccurrences(of: "\n", with: "\n      "))
+}
+
+/// A sketch in words: its shapes and labels, what the arrows connect, and how many freehand marks.
+func describeSketch(_ notes: String) -> String {
+    guard let d = notes.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let items = j["items"] as? [[String: Any]], !items.isEmpty else { return "(empty sketch)" }
+    var name: [String: String] = [:]
+    var parts: [String] = [], pen = 0
+    for it in items {
+        let t = it["t"] as? String ?? "pen", id = it["id"] as? String ?? "", label = (it["text"] as? String) ?? ""
+        switch t {
+        case "rect", "ellipse":
+            name[id] = label.isEmpty ? (t == "rect" ? "a box" : "an ellipse") : "\"\(label)\""
+            parts.append((t == "rect" ? "box " : "ellipse ") + (label.isEmpty ? "(no label)" : "\"\(label)\""))
+        case "text": name[id] = "\"\(label)\""; parts.append("text \"\(label)\"")
+        case "pen": pen += 1
+        default: break
+        }
+    }
+    for it in items where (it["t"] as? String) == "arrow" {
+        let a = (it["from"] as? String).flatMap { name[$0] } ?? "a point"
+        let b = (it["to"] as? String).flatMap { name[$0] } ?? "a point"
+        let label = (it["text"] as? String).map { " labelled \"\($0)\"" } ?? ""
+        parts.append("arrow from \(a) to \(b)\(label)")
+    }
+    if pen > 0 { parts.append("\(pen) freehand mark\(pen == 1 ? "" : "s")") }
+    return "(sketch: " + parts.joined(separator: "; ") + ")"
 }
 
 let tools: [[String: Any]] = [
     ["name": "list_todos",
-     "description": "List todos in the user's Circle todo list. Shapes show who each item is waiting on: ○ the user, △ an agent, □ something external. Filled (● ▲ ■) means done.",
+     "description": "Read the user's Circle buffer as an indented tree: todos, plain-text notes (¶, context written alongside the todos) and section headings (#). Shapes show who a todo is waiting on: ○ the user, △ an agent, □ something external. Filled (● ▲ ■) means done.",
      "inputSchema": ["type": "object", "properties": [
         "include_done": ["type": "boolean", "description": "Include completed todos (default false)"],
-        "kind": ["type": "string", "enum": ["todo", "agent", "wait"], "description": "Only this shape: todo ○, agent △, wait □"],
+        "kind": ["type": "string", "enum": ["todo", "agent", "wait", "note"], "description": "Only this type: todo ○, agent △, wait □, note ¶"],
         "query": ["type": "string", "description": "Optional case-insensitive text filter"]]]],
     ["name": "add_todo",
      "description": "Add a todo to the top of the user's list.",
      "inputSchema": ["type": "object", "required": ["title"], "properties": [
         "title": ["type": "string"], "notes": ["type": "string"],
-        "kind": ["type": "string", "enum": ["todo", "agent", "wait"], "description": "Default todo (the user's)"],
+        "kind": ["type": "string", "enum": ["todo", "agent", "wait", "note"], "description": "Default todo (the user's). note is a plain-text line."],
         "parent": ["type": "string", "description": "Id of a todo to nest this under, as a subtask"],
         "remind": ["type": "string", "description": "When to remind the user, in plain words: \"tomorrow 9am\", \"fri 2pm every week\", \"30m\""]]]],
     ["name": "update_todo",
      "description": "Change a todo's title, notes or done state. id may be a unique prefix.",
      "inputSchema": ["type": "object", "required": ["id"], "properties": [
         "id": ["type": "string"], "title": ["type": "string"], "notes": ["type": "string"], "done": ["type": "boolean"],
-        "kind": ["type": "string", "enum": ["todo", "agent", "wait"]],
+        "kind": ["type": "string", "enum": ["todo", "agent", "wait", "note"], "description": "Change the type; note turns a todo into plain text and back"],
         "parent": ["type": "string", "description": "Nest under this todo id, or \"\" for top level"],
         "remind": ["type": "string", "description": "Reminder in plain words, or \"none\" to clear"]]]],
+    ["name": "add_lines",
+     "description": "Add several lines at once, written as markdown: \"- [ ] x\" is a todo (\"- [x]\" done), \"# x\" a section heading, anything else a plain-text note. Indent with two spaces to nest. Goes at the top, or at the end of `parent`'s children.",
+     "inputSchema": ["type": "object", "required": ["markdown"], "properties": [
+        "markdown": ["type": "string"],
+        "parent": ["type": "string", "description": "Id of a line (often a section) to add these under"]]]],
     ["name": "hand_back",
      "description": "Give a todo back when you are blocked on something only the user or the outside world can provide. It becomes □ waiting with your reason appended to its notes.",
      "inputSchema": ["type": "object", "required": ["id", "reason"], "properties": [
@@ -233,11 +268,56 @@ func call(_ name: String, _ a: [String: Any]) throws -> [String: Any] {
         }
         try repo.saveLocal(t)
         return text("Added: " + line(t))
+    case "add_lines":
+        guard let md = a["markdown"] as? String, !md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return text("markdown is required", error: true)
+        }
+        var root = ""
+        if let pid = a["parent"] as? String, !pid.isEmpty {
+            guard let p = try repo.find(pid) else { return text("No unique line matches parent \(pid)", error: true) }
+            root = p.id
+        }
+        let all = try repo.all(includeDeleted: false)
+        let rows = md.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        // Top level goes first in the list (or last under the parent), in the order written.
+        var next: [String: Double] = [:]
+        next[root] = root.isEmpty ? (try repo.minSort()) - Double(rows.count) - 1
+                                  : (all.filter { $0.parent == root }.map(\.sort).max() ?? 0) + 1
+        var stack: [String] = []
+        let item = try NSRegularExpression(pattern: #"^(?:[-*+]|\d{1,3}[.)])\s+(?:\[([ xX]?)\]\s+)?"#)
+        var added: [String] = []
+        for row in rows {
+            var spaces = 0
+            for ch in row { if ch == " " { spaces += 1 } else if ch == "\t" { spaces += 2 } else { break } }
+            let level = min(spaces / 2, stack.count)
+            stack = Array(stack.prefix(level))
+            var body = row.trimmingCharacters(in: .whitespaces), kind = Kind.note, done = false
+            let ns = body as NSString
+            if let m = item.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) {
+                if m.range(at: 1).location != NSNotFound {
+                    kind = .mine; done = ns.substring(with: m.range(at: 1)).lowercased() == "x"
+                }
+                body = ns.substring(from: m.range.length)
+            }
+            let parent = stack.last ?? root
+            let sort = next[parent] ?? 1
+            next[parent] = sort + 1
+            var t = Todo(kind: body.hasPrefix("# ") ? .mine : kind, parent: parent, title: body, sort: sort, origin: origin)
+            if done { t.setDone(true) }
+            try repo.saveLocal(t)
+            stack.append(t.id)
+            added.append(String(repeating: "    ", count: level) + line(t))
+        }
+        return text("Added \(added.count) lines:\n" + added.joined(separator: "\n"))
     case "update_todo", "complete_todo", "delete_todo", "hand_back":
         guard let id = a["id"] as? String, var t = try repo.find(id) else {
             return text("No unique todo matches id \((a["id"] as? String) ?? "")", error: true)
         }
-        if name == "complete_todo" { t.setDone(true) }
+        if name == "complete_todo" {
+            guard t.kind.isTask else { return text("That line is a note, not a todo.", error: true) }
+            t.setDone(true)
+        }
         else if name == "delete_todo" { t.deleted = true }
         else if name == "hand_back" {
             let reason = (a["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,7 +328,7 @@ func call(_ name: String, _ a: [String: Any]) throws -> [String: Any] {
             if let v = a["title"] as? String, !v.isEmpty { t.title = v }
             if let v = a["notes"] as? String { t.notes = v }
             if let v = a["done"] as? Bool, v != t.done { t.setDone(v) }
-            if let v = (a["kind"] as? String).flatMap(Kind.init(rawValue:)) { t.kind = v }
+            if let v = (a["kind"] as? String).flatMap(Kind.init(rawValue:)) { t.kind = v; if v == .note && t.done { t.setDone(false) } }
             if let r = a["remind"] as? String {
                 if r.isEmpty || r == "none" { t.remindAt = 0; t.repeatRule = "" }
                 else if let p = When.parse(r) { t.remindAt = Int64(p.date.timeIntervalSince1970 * 1000); t.repeatRule = p.rule }

@@ -13,11 +13,11 @@ import { AccountState, restore, setUpKey, signIn, signOut, unlock, useVaultsOnly
 import { store, Line } from "./src/store";
 import { vaults } from "./src/vaults";
 import { Sync, SyncState } from "./src/sync";
-import { Kind, Todo, displayTitle, glyph, isBlank, isSection } from "./src/model";
+import { Kind, Todo, displayTitle, glyph, isBlank, isNote, isSection } from "./src/model";
 import { formatWhen, quickTimes, syncReminders } from "./src/reminders";
 
 // Shown on the unlock screen so you can tell an over-the-air update arrived.
-const BUILD_LABEL = "v0.1.0 · update 5" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
+const BUILD_LABEL = "v0.1.0 · update 6" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
 
 // MARK: theme
 
@@ -370,7 +370,24 @@ function Row({ p, line, onOpen, onPickSection }: { p: Palette; line: Line; onOpe
       </Pressable>
     );
   }
+  if (t.kind === "sketch") {
+    return (
+      <View style={[s.row, { paddingLeft: pad }]}>
+        <Text style={[s.glyph, s.glyphHit, { color: p.dim }]}>◇</Text>
+        <Text style={[s.title, { color: p.body }]}>{t.title || "sketch"}</Text>
+        <Text style={[s.meta, { color: p.faint, marginLeft: 8 }]}>open on Mac</Text>
+      </View>
+    );
+  }
   if (isBlank(t)) return <View style={{ height: 14 }} />;
+  if (isNote(t)) {
+    // A plain-text line: no shape, wraps, lines up with todo titles.
+    return (
+      <Pressable onPress={onOpen} style={[s.row, { paddingLeft: pad + 34 }]}>
+        <Text style={[s.title, { color: p.body }]}>{t.title}</Text>
+      </Pressable>
+    );
+  }
   const color = t.done ? p.faint : p.text;
   return (
     <View style={[s.row, { paddingLeft: pad }]}>
@@ -434,9 +451,9 @@ function Editor({ p, id, onClose }: { p: Palette; id: string | null; onClose: ()
           {!isSection(t) && (
             <>
               <View style={{ flexDirection: "row", gap: 8, marginVertical: 12 }}>
-                {(["todo", "wait", "agent"] as Kind[]).map((k) => (
-                  <Chip key={k} p={p} on={t.kind === k} onPress={() => store.update(t.id, { kind: k })}
-                    label={k === "todo" ? "○ mine" : k === "wait" ? "□ waiting" : "△ agent"} />
+                {(t.kind === "sketch" ? [] : ["todo", "wait", "agent", "note"] as Kind[]).map((k) => (
+                  <Chip key={k} p={p} on={t.kind === k} onPress={() => store.update(t.id, k === "note" ? { kind: k, done: false, doneAt: 0 } : { kind: k })}
+                    label={k === "todo" ? "○ mine" : k === "wait" ? "□ waiting" : k === "agent" ? "△ agent" : "¶ note"} />
                 ))}
               </View>
               <Text style={[s.label, { color: p.dim }]}>
@@ -450,8 +467,10 @@ function Editor({ p, id, onClose }: { p: Palette; id: string | null; onClose: ()
               </ScrollView>
             </>
           )}
-          <TextInput value={notes} onChangeText={setNotes} onBlur={save} multiline placeholder="notes"
-            placeholderTextColor={p.faint} style={[s.notes, { color: p.body }]} />
+          {t.kind !== "sketch" && (
+            <TextInput value={notes} onChangeText={setNotes} onBlur={save} multiline placeholder="notes"
+              placeholderTextColor={p.faint} style={[s.notes, { color: p.body }]} />
+          )}
         </View>
       )}
     </Modal>

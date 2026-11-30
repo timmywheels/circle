@@ -110,7 +110,7 @@ final class Store {
         var counts: [Kind: Int] = [:]
         var k: [String: [Todo]] = [:]
         for t in live {
-            if !t.done && !t.isSection && !Self.isBlank(t.title) { counts[t.kind, default: 0] += 1 }
+            if t.kind.isTask && !t.done && !t.isSection && !Self.isBlank(t.title) { counts[t.kind, default: 0] += 1 }
             k[parentID(t), default: []].append(t)
         }
         for key in k.keys { k[key]!.sort(by: Self.order) }
@@ -225,12 +225,14 @@ final class Store {
     func setKind(_ id: String, _ kind: Kind) {
         guard var t = byID[id], t.kind != kind, !t.isSection else { return }
         t.kind = kind
+        if kind == .note && t.done { t.setDone(false) }   // notes are never done
         commit([t.touched(by: device)])
     }
 
     func toggle(_ id: String) {
         guard var t = byID[id] else { return }
         if t.isSection { setCollapsed(id, !collapsed.contains(id)); return }
+        guard t.kind.isTask else { return }
         t.setDone(!t.done)
         var changes = [t.touched(by: device)]
         // Repeating: this one goes to history, the next occurrence takes its place.
@@ -425,7 +427,7 @@ final class Store {
     /// otherwise its next sibling. nil puts it at the very top.
     @discardableResult
     func insertLine(after prev: String?, title: String = "", firstChildIfOpen: Bool = true, intoSection: Bool = false,
-                    undoable: Bool = true) -> Todo {
+                    undoable: Bool = true, kind: Kind? = nil) -> Todo {
         var parent = "", sort: Double
         if let p = prev.flatMap({ byID[$0] }), !p.deleted {
             // A new line under a section heading belongs to that section, even an empty or folded one.
@@ -440,10 +442,18 @@ final class Store {
         } else {
             sort = ((kids[""] ?? []).first?.sort ?? 0) - 1
         }
-        let t = Todo(kind: filter ?? .mine, parent: parent, title: title, sort: sort, origin: device)
+        let t = Todo(kind: filter ?? kind ?? .mine, parent: parent, title: title, sort: sort, origin: device)
         if undoable { var gone = t; gone.deleted = true; pushUndo([gone]) }
         commit([t])
         return t
+    }
+
+    /// What a new line under `parent` starts as: whatever most of its lines are (a list stays a list,
+    /// notes stay notes). Plain text when there's nothing to go on.
+    func defaultKind(under parent: String) -> Kind {
+        let lines = (kids[parent] ?? []).filter { !$0.isSection && $0.kind != .sketch && !Self.isBlank($0.title) }
+        let tasks = lines.filter { $0.kind.isTask }.count
+        return tasks > 0 && tasks >= lines.count - tasks ? .mine : .note
     }
 
     /// A new line just above `id`, as its sibling.
@@ -454,7 +464,8 @@ final class Store {
         let sibs = kids[p] ?? []
         let i = sibs.firstIndex(where: { $0.id == id }) ?? 0
         let sort = i > 0 ? (sibs[i - 1].sort + tg.sort) / 2 : tg.sort - 1
-        let t = Todo(kind: filter ?? tg.kind, parent: p, title: "", sort: sort, origin: device)
+        let t = Todo(kind: filter ?? (tg.isSection ? defaultKind(under: p) : (tg.kind.isTask ? .mine : .note)),
+                     parent: p, title: "", sort: sort, origin: device)
         var gone = t; gone.deleted = true; pushUndo([gone])
         commit([t])
         return t
@@ -462,16 +473,16 @@ final class Store {
 
     /// Last child of `parent` (pasting an indented list).
     @discardableResult
-    func appendChild(_ parent: String, title: String) -> Todo? {
+    func appendChild(_ parent: String, title: String, kind: Kind = .mine) -> Todo? {
         guard byID[parent] != nil else { return nil }
-        let t = Todo(kind: filter ?? .mine, parent: parent, title: title, sort: ((kids[parent] ?? []).last?.sort ?? 0) + 1, origin: device)
+        let t = Todo(kind: filter ?? kind, parent: parent, title: title, sort: ((kids[parent] ?? []).last?.sort ?? 0) + 1, origin: device)
         commit([t])
         collapsed.remove(parent)
         return t
     }
 
     func setDone(_ id: String, _ on: Bool) {
-        guard var t = byID[id], t.done != on, !t.isSection else { return }
+        guard var t = byID[id], t.done != on, !t.isSection, t.kind.isTask else { return }
         t.setDone(on)
         commit([t.touched(by: device)])
     }

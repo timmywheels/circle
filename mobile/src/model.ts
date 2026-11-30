@@ -1,5 +1,7 @@
 // The same todo the Mac app stores. Merge rule: last writer wins on (updatedAt, origin).
-export type Kind = "todo" | "agent" | "wait";
+// "note" is a plain-text line: no shape, never done, not counted.
+// "sketch" is a drawing (its strokes are JSON in notes); the phone shows it but can't draw yet.
+export type Kind = "todo" | "agent" | "wait" | "note" | "sketch";
 
 export type Todo = {
   id: string; kind: Kind; parent: string; title: string; notes: string; done: boolean;
@@ -7,8 +9,10 @@ export type Todo = {
   doneAt: number; remindAt: number; repeatRule: string;
 };
 
+export const isNote = (t: Todo) => t.kind === "note";
+
 export const glyph = (t: Todo) =>
-  t.kind === "agent" ? (t.done ? "▲" : "△") : t.kind === "wait" ? (t.done ? "■" : "□") : (t.done ? "●" : "○");
+  t.kind === "note" ? "" : t.kind === "sketch" ? "◇" : t.kind === "agent" ? (t.done ? "▲" : "△") : t.kind === "wait" ? (t.done ? "■" : "□") : (t.done ? "●" : "○");
 
 export const isSection = (t: Todo) => t.title.startsWith("# ");
 export const isBlank = (t: Todo) => { const s = t.title.trim(); return s === "" || s === "#"; };

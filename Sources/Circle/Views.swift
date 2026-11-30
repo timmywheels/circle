@@ -47,6 +47,9 @@ struct RootView: View {
                                    startPoint: .top, endPoint: .bottom)
                         .frame(height: 34).allowsHitTesting(false)
                 }
+                .overlay {
+                    if let id = app.canvasID { CanvasHost(id: id, app: app).id(id) }
+                }
             Rectangle().fill(Theme.line).frame(height: 1)
             StatusLine()
         }
@@ -424,7 +427,7 @@ struct ShapeCounts: View {
     var body: some View {
         let s = app.store
         HStack(spacing: 10) {
-            ForEach(Kind.allCases, id: \.self) { k in
+            ForEach(Kind.shapes, id: \.self) { k in
                 Button {
                     s.filter = s.filter == k ? nil : k
                 } label: {

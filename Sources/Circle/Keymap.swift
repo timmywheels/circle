@@ -18,6 +18,8 @@ enum Action: String, CaseIterable, Identifiable {
     case followLink = "follow_link", back
     case hideDone = "hide_done", logbook
     case palette, help
+    case toggleType = "toggle_type"
+    case sketch
 
     var id: String { rawValue }
 
@@ -59,6 +61,8 @@ enum Action: String, CaseIterable, Identifiable {
         case .logbook: return "logbook"
         case .palette: return "command palette"
         case .help: return "keyboard shortcuts"
+        case .toggleType: return "note ↔ todo"
+        case .sketch: return "sketch (or type ~~~)"
         }
     }
 
@@ -76,7 +80,7 @@ enum Action: String, CaseIterable, Identifiable {
         .filterMine: ["alt+1"], .filterAgent: ["alt+2"], .filterWaiting: ["alt+3"], .filterAll: ["alt+0"],
         .followLink: ["cmd+alt+enter"], .back: ["cmd+["],
         .hideDone: ["cmd+shift+h"], .logbook: ["cmd+shift+l"],
-        .palette: ["cmd+k"], .help: ["cmd+/"],
+        .palette: ["cmd+k"], .help: ["cmd+/"], .toggleType: ["cmd+l"], .sketch: ["cmd+e"],
     ]
 
     /// Keys the buffer gives to commands instead of typing: anything with ⌘ ⌥ ⌃, plus tab.

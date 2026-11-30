@@ -123,7 +123,7 @@ class Store implements SyncTarget {
   }
 
   openCount() {
-    return Object.values(this.rows).filter((t) => !t.deleted && !t.done && !isSection(t) && !isBlank(t)).length;
+    return Object.values(this.rows).filter((t) => !t.deleted && !t.done && t.kind !== "note" && t.kind !== "sketch" && !isSection(t) && !isBlank(t)).length;
   }
 
   // MARK: edits
@@ -160,7 +160,7 @@ class Store implements SyncTarget {
 
   toggle(id: string) {
     const t = this.rows[id];
-    if (!t || isSection(t)) return;
+    if (!t || isSection(t) || t.kind === "note" || t.kind === "sketch") return;
     this.update(id, { done: !t.done, doneAt: t.done ? 0 : Date.now() });
   }
 

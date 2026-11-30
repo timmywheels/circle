@@ -57,7 +57,7 @@ export class Vault {
   open(r: SealedRow): Todo {
     const p = JSON.parse(dec.decode(this.openBytes(r.blob, enc.encode(r.id)))) as Partial<Payload>;
     return {
-      id: r.id, kind: (["todo", "agent", "wait"].includes(p.kind as string) ? p.kind : "todo") as Kind,
+      id: r.id, kind: (["todo", "agent", "wait", "note", "sketch"].includes(p.kind as string) ? p.kind : "todo") as Kind,
       parent: p.parent ?? "", title: p.title ?? "", notes: p.notes ?? "", done: !!p.done,
       sort: p.sort ?? 0, createdAt: p.createdAt ?? 0, updatedAt: r.updated_at, deleted: r.deleted,
       origin: r.origin, doneAt: p.doneAt ?? 0, remindAt: p.remindAt ?? 0, repeatRule: p.repeatRule ?? "",

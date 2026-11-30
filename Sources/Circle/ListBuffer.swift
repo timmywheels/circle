@@ -137,6 +137,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
     init(app: AppModel) {
         self.app = app
         super.init()
+        app.buffer = self
         Self.installReturnMonitor()
     }
 
@@ -150,7 +151,8 @@ final class BufferController: NSObject, NSTextViewDelegate {
                   e.modifierFlags.intersection([.command, .option, .control]).isEmpty,
                   let tv = e.window?.firstResponder as? BufferTextView, !tv.hasMarkedText(),
                   let c = tv.controller else { return e }
-            let handled = MainActor.assumeIsolated { !c.completing && c.newline() }
+            let flip = e.modifierFlags.contains(.shift)
+            let handled = MainActor.assumeIsolated { !c.completing && c.newline(flip: flip) }
             return handled ? nil : e
         }
     }
@@ -223,7 +225,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
             parts.append((text, overdue ? Theme.nsAccent : Self.dim))
         }
         if let p = store.progress[t.id] { parts.append(("\(p.done)/\(p.total)", p.done == p.total ? Self.faint : Self.dim)) }
-        if !t.notes.isEmpty { parts.append(("¶", Self.faint)) }
+        if !t.notes.isEmpty && t.kind != .sketch { parts.append(("¶", Self.faint)) }   // a sketch's notes are its drawing
         if store.logbook {
             parts.append((Date(timeIntervalSince1970: Double(t.completedAt) / 1000).formatted(.dateTime.month(.abbreviated).day().hour().minute()), Self.faint))
         }
@@ -255,7 +257,9 @@ final class BufferController: NSObject, NSTextViewDelegate {
             let m = meta(for: t, depth: d)
             next[t.id] = LineInfo(todo: t, depth: d, hasKids: kids, collapsed: store.collapsed.contains(t.id),
                                   meta: m, running: app.runner.run(for: t.id)?.status == .running)
-            sig += t.id; sig += "\u{1}"; sig += t.title; sig += "\u{1}\(d)\(t.done ? 1 : 0)\(m?.string ?? "")\u{2}"
+            sig += t.id; sig += "\u{1}"; sig += t.title; sig += "\u{1}\(d)\(t.done ? 1 : 0)\(t.kind.rawValue)\(m?.string ?? "")"
+            if t.kind == .sketch { sig += "\(t.notes.count)" }
+            sig += "\u{2}"
         }
         info = next
         knownRevision = store.revision
@@ -276,7 +280,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
         // All the gap sits after a line: TextKit gives an empty last line (the extra line fragment)
         // no "before" spacing, so splitting the gap made the last row sit closer than the rest.
         p.paragraphSpacingBefore = first ? 5 : (t.isSection && li.depth == 0 ? 10 : 0)
-        p.paragraphSpacing = 10
+        p.paragraphSpacing = 10 + (t.kind == .sketch ? sketchHeight(t) + 12 : 0)
         var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: t.done ? Self.faint : Self.label,
                                                     .paragraphStyle: p, .todoID: id]
         if t.done { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue; attrs[.strikethroughColor] = Self.faint }
@@ -487,6 +491,8 @@ final class BufferController: NSObject, NSTextViewDelegate {
         var seen = Set<String>()
         var ids: [String] = []
         var prev: String?
+        var trimmed: [String: Int] = [:]   // checkbox prefixes removed, so the caret can follow
+        var openAfter: String?
         let s = ts.string as NSString
         for (i, l) in ls.enumerated() {
             let text = s.substring(with: l.range)
@@ -496,11 +502,27 @@ final class BufferController: NSObject, NSTextViewDelegate {
             if let x = id, let t = store.todo(x) {
                 seen.insert(x)
                 if t.title != text {
-                    if t.isSection != text.hasPrefix("# ") { structural = true }
-                    store.setTitle(x, text)
+                    if !t.isSection, t.kind != .sketch, text == "~~~" || text.hasPrefix("~~~ ") {
+                        // "~~~" on a line starts a sketch there (the rest of the line is its title).
+                        store.setTitle(x, String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces))
+                        store.setKind(x, .sketch)
+                        trimmed[x] = 4
+                        openAfter = x
+                        structural = true
+                    } else if !t.isSection, let (rest, done, cut) = Self.checkbox(text) {
+                        // "[] " (or "- [ ] ", "[x] ") at the start of a line makes it a todo.
+                        store.setTitle(x, rest)
+                        store.setKind(x, .mine)
+                        if done { store.setDone(x, true) }
+                        trimmed[x] = cut
+                        structural = true
+                    } else {
+                        if t.isSection != text.hasPrefix("# ") { structural = true }
+                        store.setTitle(x, text)
+                    }
                 }
             } else {
-                let t = store.insertLine(after: prev, title: text)
+                let t = store.insertLine(after: prev, title: text, kind: continuing(prev))
                 seen.insert(t.id)
                 id = t.id
                 structural = true
@@ -514,9 +536,13 @@ final class BufferController: NSObject, NSTextViewDelegate {
         }
         if structural {
             let caret = caretLine()
-            let want = caret.map { (ids[min($0.index, ids.count - 1)], $0.column) }
+            let want = caret.map { c -> (String, Int) in
+                let id = ids[min(c.index, ids.count - 1)]
+                return (id, max(0, c.column - (trimmed[id] ?? 0)))
+            }
             render(force: true)
             if let w = want { placeCaret(on: w.0, column: w.1) }
+            if let s = openAfter { DispatchQueue.main.async { [weak self] in self?.openSketchView(s) } }
         } else {
             renderedIDs = ids
             signature = refreshInfo()
@@ -561,22 +587,78 @@ final class BufferController: NSObject, NSTextViewDelegate {
         }
     }
 
+    // MARK: sketches
+
+    /// A sketch is a block in the list: a preview of its canvas under the line. Opening it (click,
+    /// ⌘E, ↩ on an untitled one) shows the full canvas over the list.
+    func sketchHeight(_ t: Todo) -> CGFloat { Sketch.blockHeight(t.notes) }
+
+    /// The preview area under a sketch line, inside its paragraph spacing.
+    func sketchRect(for l: Line) -> NSRect? {
+        guard let tv = textView, let id = l.id, let li = info[id], li.todo.kind == .sketch, let b = band(for: l) else { return nil }
+        let x = textX(depth: li.depth, section: false)
+        return NSRect(x: x, y: b.maxY + 2, width: max(120, tv.bounds.width - x - 16), height: sketchHeight(li.todo))
+    }
+
+    func openSketchView(_ id: String) {
+        guard editable, store.todo(id)?.kind == .sketch else { return }
+        app.openCanvas(id)
+    }
+
     // MARK: commands from the text view
 
-    /// ↩: split the line at the caret (the rest becomes the next todo).
-    func newline() -> Bool {
+    /// What a new line after `id` starts as: the same type as that line (↩ continues a list or a
+    /// paragraph); under a section heading, whatever most of that section is.
+    func continuing(_ id: String?) -> Kind {
+        guard let id, let t = store.todo(id) else { return .note }
+        if t.isSection { return store.defaultKind(under: t.id) }
+        return t.kind.isTask ? .mine : .note
+    }
+
+    private static let checkboxRE = try! NSRegularExpression(pattern: #"^(?:[-*+]\s+)?\[([ xX]?)\]\s"#)
+
+    /// A markdown checkbox at the start of a line: the rest of the line, whether it was checked,
+    /// and how many characters the marker took.
+    static func checkbox(_ text: String) -> (String, Bool, Int)? {
+        let ns = text as NSString
+        guard let m = checkboxRE.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let mark = ns.substring(with: m.range(at: 1)).lowercased()
+        return (ns.substring(from: m.range.length), mark == "x", m.range.length)
+    }
+
+    /// ↩: split the line at the caret; the new line is the same type (todo or note) as this one.
+    /// ⇧↩: the new line is the other type. On an empty line, ↩ ends a list (todo → note) and
+    /// ⇧↩ flips the line's type in place.
+    func newline(flip: Bool = false) -> Bool {
         guard editable, let tv = textView else { return false }
         // The whole ↩ (rename + new line, or outdent) is one undo step.
         store.beginUndoGroup()
         defer { store.endUndoGroup(keep: true) }
         if tv.selectedRange().length > 0 { tv.insertText("", replacementRange: tv.selectedRange()) }
         guard let c = caretLine(), let id = c.line.id, let t = store.todo(id) else {
-            let n = store.insertLine(after: nil)
+            let n = store.insertLine(after: nil, kind: flip ? .mine : .note)
             render(force: true); placeCaret(on: n.id, column: 0)
             return true
         }
         let text = (tv.string as NSString).substring(with: c.line.range)
         let depth = info[id]?.depth ?? 0
+        if t.kind == .sketch && Store.isBlank(text) && !flip { openSketchView(id); return true }
+        let base = continuing(id)
+        let kind: Kind = flip ? (base == .note ? .mine : .note) : base
+        if Store.isBlank(text) && !t.isSection && store.filter == nil {
+            // ⇧↩ on an empty line: switch what it is, stay put.
+            if flip {
+                store.setKind(id, t.kind.isTask ? .note : .mine)
+                render(force: true); placeCaret(on: id, column: (text as NSString).length)
+                return true
+            }
+            // ↩ on an empty todo ends the list: the line becomes plain text.
+            if t.kind.isTask {
+                store.setKind(id, .note)
+                render(force: true); placeCaret(on: id, column: (text as NSString).length)
+                return true
+            }
+        }
         // ↩ on an empty nested line steps it out a level instead.
         if Store.isBlank(text) && depth > 0 && store.filter == nil {
             store.outdent(id)
@@ -594,7 +676,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
         let tail = (text as NSString).substring(from: c.column)
         if tail.isEmpty { head = app.applyLineCommands(id, head) }
         if head != t.title { store.setTitle(id, head) }
-        let n = store.insertLine(after: id, title: tail, intoSection: t.isSection)
+        let n = store.insertLine(after: id, title: tail, intoSection: t.isSection, kind: kind)
         if head != titleOnEnter { store.rewriteLinks(id, from: titleOnEnter); titleOnEnter = head }
         render(force: true)
         placeCaret(on: n.id, column: 0)
@@ -627,6 +709,28 @@ final class BufferController: NSObject, NSTextViewDelegate {
             for id in ids.reversed() { store.removeLine(id) }
             render(force: true)
             if let n = next { placeCaret(on: n, column: nil) }
+            return
+        case .sketch:
+            guard editable else { return }
+            if let id = caretID, let t = store.todo(id), !t.isSection, Store.isBlank(t.title) || t.kind == .sketch {
+                store.setKind(id, .sketch)
+                render(force: true)
+                openSketchView(id)
+            } else {
+                let n = store.insertLine(after: caretID, firstChildIfOpen: false, kind: .sketch)
+                render(force: true)
+                openSketchView(n.id)
+            }
+            return
+        case .toggleType:
+            guard editable else { return }
+            // Any note in the selection: all become todos. Otherwise all become notes.
+            let lines = ids.compactMap { store.todo($0) }.filter { !$0.isSection }
+            let toTask = lines.contains { !$0.kind.isTask }
+            for t in lines { store.setKind(t.id, toTask ? .mine : .note) }
+            let keep = captureSelection()
+            render(force: true)
+            restoreSelection(keep)
             return
         case .shapeMine: for id in ids { store.setKind(id, .mine) }
         case .shapeWaiting: for id in ids { store.setKind(id, .waiting) }
@@ -674,7 +778,8 @@ final class BufferController: NSObject, NSTextViewDelegate {
         var out: [String] = []
         func emit(_ t: Todo, _ level: Int) {
             let pad = String(repeating: "  ", count: max(0, level))
-            out.append(t.isSection ? pad + t.title : pad + (t.done ? "- [x] " : "- [ ] ") + t.title)
+            out.append(t.kind == .sketch ? pad + "~~~ " + t.title
+                       : t.isSection || !t.kind.isTask ? pad + t.title : pad + (t.done ? "- [x] " : "- [ ] ") + t.title)
             if store.collapsed.contains(t.id) { for c in store.children(t.id) where !c.deleted { emit(c, level + 1) } }
         }
         for id in ids { if let li = info[id] { emit(li.todo, li.depth - base) } }
@@ -697,7 +802,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
     /// Pasting several lines makes several todos; indentation nests them.
     func paste() -> Bool {
         guard editable, let raw = NSPasteboard.general.string(forType: .string), raw.contains("\n") else { return false }
-        var items: [(level: Int, title: String, done: Bool)] = []
+        var items: [(level: Int, title: String, done: Bool, kind: Kind)] = []
         var unit = Int.max
         let rows = raw.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n")
         var indents: [Int] = []
@@ -706,15 +811,19 @@ final class BufferController: NSObject, NSTextViewDelegate {
             for ch in row { if ch == " " { spaces += 1 } else if ch == "\t" { spaces += 4 } else { break } }
             let body = row.trimmingCharacters(in: .whitespaces)
             guard !body.isEmpty else { continue }
-            var title = body, done = false
+            var title = body, done = false, kind = Kind.note
             let ns = body as NSString
+            // "- [ ] x" is a todo; anything else (plain text, "- bullets") comes in as notes.
             if let m = Self.itemRE.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)) {
-                if m.range(at: 1).location != NSNotFound { done = ns.substring(with: m.range(at: 1)).lowercased() == "x" }
+                if m.range(at: 1).location != NSNotFound {
+                    done = ns.substring(with: m.range(at: 1)).lowercased() == "x"
+                    kind = .mine
+                }
                 title = ns.substring(from: m.range.length)
             }
             if spaces > 0 { unit = min(unit, spaces) }
             indents.append(spaces)
-            items.append((0, title, done))
+            items.append((0, title, done, kind))
         }
         guard !items.isEmpty else { return false }
         let minIndent = indents.min() ?? 0
@@ -727,11 +836,11 @@ final class BufferController: NSObject, NSTextViewDelegate {
         for (k, it) in items.enumerated() {
             var t: Todo?
             if k == 0, let a = anchor, let cur = store.todo(a), Store.isBlank(cur.title) {
-                store.setTitle(a, it.title); t = store.todo(a)
+                store.setTitle(a, it.title); store.setKind(a, it.kind); t = store.todo(a)
             } else if it.level == 0 || lastAt[it.level - 1] == nil {
-                t = store.insertLine(after: lastAt[0] ?? anchor, title: it.title, firstChildIfOpen: false, undoable: false)
+                t = store.insertLine(after: lastAt[0] ?? anchor, title: it.title, firstChildIfOpen: false, undoable: false, kind: it.kind)
             } else if let parent = lastAt[it.level - 1] {
-                t = store.appendChild(parent, title: it.title)
+                t = store.appendChild(parent, title: it.title, kind: it.kind)
             }
             guard let made = t else { continue }
             if it.done { store.setDone(made.id, true) }
@@ -778,7 +887,7 @@ final class BufferController: NSObject, NSTextViewDelegate {
 
     // MARK: hit testing for the margins
 
-    enum Zone { case chevron(String), glyph(String), meta(String), link(String), text }
+    enum Zone { case chevron(String), glyph(String), meta(String), link(String), sketch(String), text }
 
     /// The rect a line occupies (every wrapped fragment, spacing included), in view coordinates.
     func rect(for l: Line) -> NSRect? {
@@ -850,10 +959,11 @@ final class BufferController: NSObject, NSTextViewDelegate {
         guard let tv = textView else { return .text }
         for l in lines() {
             guard let id = l.id, let li = info[id], let r = rect(for: l), p.y >= r.minY, p.y < r.maxY else { continue }
+            if li.todo.kind == .sketch, let a = sketchRect(for: l), a.contains(p) { return .sketch(id) }
             let gx = glyphX(depth: li.depth)
             if li.hasKids, p.x >= chevronX(depth: li.depth) - 4, p.x < gx - 2 { return .chevron(id) }
             // The whole gutter left of the title grabs the todo, not just the shape itself.
-            if !li.todo.isSection, !Store.isBlank(li.todo.title), p.x >= (li.hasKids ? gx - 2 : gx - 12), p.x < textX(depth: li.depth, section: false) - 3 { return .glyph(id) }
+            if !li.todo.isSection, li.todo.kind == .sketch || !Store.isBlank(li.todo.title), p.x >= (li.hasKids ? gx - 2 : gx - 12), p.x < textX(depth: li.depth, section: false) - 3 { return .glyph(id) }
             if let m = li.meta, p.x > tv.bounds.width - 16 - m.size().width - 8 { return .meta(id) }
             if let lm = tv.layoutManager, let tc = tv.textContainer, let ts = tv.textStorage, ts.length > 0 {
                 let o = tv.textContainerOrigin
@@ -1126,6 +1236,8 @@ final class BufferTextView: NSTextView {
             MainActor.assumeIsolated { c.toggleCollapse(id) }
         case .glyph(let id):
             trackGlyph(id, from: p, controller: c)
+        case .sketch(let id):
+            MainActor.assumeIsolated { c.openSketchView(id) }
         case .meta(let id):
             MainActor.assumeIsolated {
                 c.placeCaret(on: id, column: nil)
@@ -1161,7 +1273,9 @@ final class BufferTextView: NSTextView {
             } else {
                 if dragging { NSCursor.pop() }
                 MainActor.assumeIsolated {
-                    if dragging { c.app.dragEnded(at: q) } else { c.toggleDone(id) }
+                    if dragging { c.app.dragEnded(at: q) }
+                    else if c.store.todo(id)?.kind == .sketch { c.openSketchView(id) }
+                    else { c.toggleDone(id) }
                 }
                 needsDisplay = true
                 break
@@ -1238,19 +1352,33 @@ final class BufferTextView: NSTextView {
             }
             // A blank line is space, not a todo: no shape, except a faint one under the caret
             // to show that typing there makes a todo.
-            let blank = !li.todo.isSection && Store.isBlank(li.todo.title)
+            let blank = !li.todo.isSection && li.todo.kind != .sketch && Store.isBlank(li.todo.title)
             if blank, let ci = caretIdx, ls[ci].id == id, (focused || c.app.panelOpen) {
                 let g = NSAttributedString(string: li.todo.glyph, attributes: [.font: font, .foregroundColor: BufferController.faint])
                 g.draw(at: NSPoint(x: c.glyphX(depth: li.depth), y: base - font.ascender))
             }
-            if !li.todo.isSection, !blank {
+            if li.todo.kind == .sketch, let a = c.sketchRect(for: l) {
+                let box = NSBezierPath(roundedRect: a.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+                NSColor.ink(0.035).setFill(); box.fill()
+                let k = Sketch.decode(li.todo.notes)
+                if k.items.isEmpty {
+                    let hint = NSAttributedString(string: "empty sketch · click to open",
+                                                  attributes: [.font: c.smallFont, .foregroundColor: BufferController.faint])
+                    hint.draw(at: NSPoint(x: a.minX + 10, y: a.minY + 8))
+                } else {
+                    SketchDraw.preview(k, in: a.insetBy(dx: 10, dy: 6), ink: BufferController.dim)
+                }
+            }
+            if !li.todo.isSection, !blank, li.todo.kind != .note || hoverGlyph == id || draggingID == id {
                 let hot = hoverGlyph == id || draggingID == id
                 let lifted = hoverRow == id && !li.todo.done
                 let color: NSColor = li.running ? Theme.nsAccent
                     : hot ? BufferController.label
                     : li.todo.done ? BufferController.faint
                     : lifted ? NSColor.ink(0.6) : BufferController.dim
-                let g = NSAttributedString(string: li.todo.glyph, attributes: [.font: font, .foregroundColor: color])
+                // A note has no shape; hovering its gutter shows a grip so it can still be dragged.
+                let shape = li.todo.kind == .note ? "⋮" : li.todo.glyph
+                let g = NSAttributedString(string: shape, attributes: [.font: font, .foregroundColor: color])
                 if hot {
                     // Center the handle on the shape's ink, whatever font it falls back to.
                     let ink = g.boundingRect(with: NSSize(width: 100, height: 100), options: [.usesDeviceMetrics])

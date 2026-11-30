@@ -28,6 +28,9 @@ struct CircleApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Todo") { app.focusInput(top: true) }.keyboardShortcut("n")
                 Button("New Section") { app.newSection() }.keyboardShortcut("n", modifiers: [.command, .shift])
+                // ⌘L itself is handled by the list (it works on a whole selection); this is the menu twin.
+                Button("Toggle Note / Todo   ⌘L") { if let b = app.buffer { b.perform(.toggleType) } else { app.perform(.toggleType) } }
+                Button("Sketch   ⌘E") { app.buffer?.perform(.sketch) }
             }
             CommandGroup(before: .toolbar) {
                 Button("Bigger") { Settings.shared.zoom(1) }.keyboardShortcut("=")
@@ -132,6 +135,22 @@ struct DropHint: Equatable {
 
 @MainActor @Observable
 final class AppModel {
+    /// The list buffer, for menu commands that act on its selection (⌘L, ⌘E).
+    @ObservationIgnored weak var buffer: BufferController?
+    /// The sketch open as a canvas over the list, if any.
+    var canvasID: String?
+
+    func openCanvas(_ id: String) {
+        guard store.todo(id)?.kind == .sketch else { return }
+        panelOpen = false; paletteOpen = false
+        canvasID = id
+    }
+
+    func closeCanvas() {
+        guard let id = canvasID else { return }
+        canvasID = nil
+        moveCaret(to: id, column: nil)
+    }
     static let shared = AppModel()
 
     let store: Store
@@ -382,6 +401,7 @@ final class AppModel {
         if compact { panelOpen = false }
         // Already on a blank line: that line is the new todo, just type.
         if !top, let s = store.selection, let cur = store.todo(s), !cur.isSection, Store.isBlank(cur.title) {
+            store.setKind(s, .mine)   // "New Todo" on an empty note line makes it a todo
             moveCaret(to: s, column: 0); return
         }
         let t = store.insertLine(after: top ? nil : store.selection, title: "", firstChildIfOpen: !top, intoSection: !top)
@@ -566,6 +586,9 @@ final class AppModel {
         case .newSection: newSection()
         case .palette: paletteOpen.toggle()
         case .help: helpOpen.toggle()
+        case .toggleType:
+            if let id = sel, let t = s.todo(id), !t.isSection { s.setKind(id, t.kind.isTask ? .note : .mine) }
+        case .sketch: break   // handled by the list
         }
     }
 
