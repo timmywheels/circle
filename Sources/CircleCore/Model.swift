@@ -7,10 +7,14 @@ public enum Kind: String, Codable, CaseIterable, Sendable {
     case waiting = "wait"  // □ ■  waiting on something else
     case note              //      plain text: no shape, never done, not counted
     case sketch            // ◇    a drawing (its strokes live in notes, as JSON)
+    case page              //      a note page: body is markdown in notes, title is its first line
+    case folder            //      a folder of pages
 
     /// The todo shapes (everything but notes), in cycle order.
     public static let shapes: [Kind] = [.mine, .agent, .waiting]
-    public var isTask: Bool { self != .note && self != .sketch }
+    public var isTask: Bool { self == .mine || self == .agent || self == .waiting }
+    /// Rows that belong to Notes (pages and folders), not the task list.
+    public var isNotes: Bool { self == .page || self == .folder }
 
     public func glyph(done: Bool) -> String {
         switch self {
@@ -19,6 +23,7 @@ public enum Kind: String, Codable, CaseIterable, Sendable {
         case .waiting: return done ? "■" : "□"
         case .note: return ""
         case .sketch: return "◇"
+        case .page, .folder: return ""
         }
     }
     public var next: Kind {

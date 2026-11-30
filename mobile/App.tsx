@@ -15,13 +15,16 @@ import { vaults } from "./src/vaults";
 import { Sync, SyncState } from "./src/sync";
 import { Kind, Todo, displayTitle, glyph, isBlank, isNote, isSection } from "./src/model";
 import { formatWhen, quickTimes, syncReminders } from "./src/reminders";
+import { NoteScreen, NotesList } from "./src/NotesUI";
 
 // Shown on the unlock screen so you can tell an over-the-air update arrived.
-const BUILD_LABEL = "v0.1.0 · update 6" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
+const BUILD_LABEL = "v0.1.0 · update 7 (notes)" + (Updates.updateId ? " · " + Updates.updateId.slice(0, 8) : "");
 
 // MARK: theme
 
-const MONO = Platform.select({ ios: "Menlo", default: "monospace" });
+// The recovery key stays monospaced (easier to copy by eye); everything else uses the system font.
+const KEYFONT = Platform.select({ ios: "Menlo", default: "monospace" });
+const MONO = undefined;
 
 function usePalette() {
   const dark = useColorScheme() === "dark";
@@ -152,7 +155,7 @@ function NewKey({ p, recovery, onDone }: { p: Palette; recovery: string; onDone:
       <Text style={[s.lede, { color: p.body }]}>
         Save it somewhere safe, like 1Password. It unlocks your list on a new device. Circle can't recover it for you.
       </Text>
-      <Text selectable style={[s.keyInput, { color: p.text, backgroundColor: p.fill, fontFamily: MONO }]}>{recovery}</Text>
+      <Text selectable style={[s.keyInput, { color: p.text, backgroundColor: p.fill, fontFamily: KEYFONT }]}>{recovery}</Text>
       <Pressable onPress={() => Clipboard.setStringAsync(recovery)} style={{ marginBottom: 18 }}>
         <Text style={{ color: p.dim }}>Copy</Text>
       </Pressable>
@@ -177,6 +180,8 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
   const [draft, setDraft] = useState("");
   const syncRef = useRef<Sync | null>(null);
   const [booted, setBooted] = useState(false);
+  const [tab, setTab] = useState<"notes" | "tasks">("notes");
+  const [openNote, setOpenNote] = useState<string | null>(null);
   const input = useRef<{ focus: () => void } | null>(null);
   const [vaultID, setVaultID] = useState<string | null>(null);
   useSyncExternalStore((f) => vaults.subscribe(f), () => vaults.version);
@@ -300,13 +305,22 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
             <Text style={[s.headerTitle, { color: p.text }]}>{vaultID === null ? "Circle" : vaults.name(vaultID)}</Text>
             <Text style={{ color: p.faint, fontSize: 11 }}>▾</Text>
           </Pressable>
+          <View style={[s.seg, { backgroundColor: p.fill }]}>
+            {(["notes", "tasks"] as const).map((t) => (
+              <Pressable key={t} onPress={() => { Haptics.selectionAsync(); setTab(t); }} hitSlop={6}
+                         style={[s.segBtn, tab === t && { backgroundColor: p.bg }]}>
+                <Text style={{ color: tab === t ? p.text : p.dim, fontSize: 15, fontWeight: "600" }}>{t === "notes" ? "Notes" : "Tasks"}</Text>
+              </Pressable>
+            ))}
+          </View>
           <Pressable onPress={menu} hitSlop={12} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={{ color: p.dim, fontSize: 13 }}>○ {loaded ? store.openCount() : ""}</Text>
             <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dot }} />
           </Pressable>
         </View>
 
-        <FlatList
+        {tab === "notes" && loaded && <NotesList p={p} onOpen={setOpenNote} />}
+        {(tab === "tasks" || !loaded) && <FlatList
           data={lines}
           keyExtractor={(l) => l.todo.id}
           keyboardShouldPersistTaps="handled"
@@ -331,9 +345,9 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
               <Pressable onPress={newVault}><Text style={{ color: p.dim }}>New vault</Text></Pressable>
             </View>
           ) : undefined}
-        />
+        />}
 
-        <View style={[s.composer, { borderTopColor: p.line }]}>
+        {tab === "tasks" && <View style={[s.composer, { borderTopColor: p.line }]}>
           {sections.length > 0 && (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} keyboardShouldPersistTaps="always"
                         contentContainerStyle={{ gap: 6, paddingHorizontal: 14, paddingBottom: 8 }}>
@@ -347,10 +361,11 @@ function ListScreen({ p, acct, onSignOut }: { p: Palette; acct: Ready; onSignOut
             ref={input as never} value={draft} onChangeText={setDraft} onSubmitEditing={add} submitBehavior="submit"
             placeholder={targetTodo ? "Add to " + displayTitle(targetTodo) : "Add a todo"} placeholderTextColor={p.faint}
             returnKeyType="done" style={[s.input, { color: p.text, backgroundColor: p.fill }]} />
-        </View>
+        </View>}
       </KeyboardAvoidingView>
 
       <Editor p={p} id={editing} onClose={() => setEditing(null)} />
+      <NoteScreen p={p} id={openNote} onClose={() => setOpenNote(null)} />
     </SafeAreaView>
   );
 }
@@ -494,11 +509,13 @@ const s = StyleSheet.create({
   h1: { fontSize: 20, fontWeight: "600", marginBottom: 10 },
   lede: { fontSize: 15, lineHeight: 21, textAlign: "center", marginBottom: 26, maxWidth: 320 },
   error: { marginTop: 18, textAlign: "center", fontSize: 13 },
-  keyInput: { width: "100%", borderRadius: 8, padding: 14, fontSize: 15, fontFamily: MONO, marginBottom: 14, minHeight: 64 },
+  keyInput: { width: "100%", borderRadius: 8, padding: 14, fontSize: 15, fontFamily: KEYFONT, marginBottom: 14, minHeight: 64 },
   primary: { borderRadius: 8, paddingVertical: 12, paddingHorizontal: 28 },
   primaryText: { fontSize: 16, fontWeight: "600" },
   header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 18, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth },
   headerTitle: { fontSize: 17, fontWeight: "600" },
+  seg: { flexDirection: "row", borderRadius: 10, padding: 3 },
+  segBtn: { paddingHorizontal: 16, paddingVertical: 7, borderRadius: 8 },
   row: { flexDirection: "row", alignItems: "center", paddingRight: 16, minHeight: 40 },
   glyphHit: { width: 26, alignItems: "center", marginRight: 8 },
   glyph: { fontSize: 15, fontFamily: MONO },

@@ -702,8 +702,6 @@ final class CanvasView: NSView, NSTextFieldDelegate, NSUserInterfaceValidations 
             let k = NSAttributedString(string: tools[i].2, attributes: [.font: NSFont.systemFont(ofSize: 8), .foregroundColor: NSColor.ink(0.35)])
             k.draw(at: NSPoint(x: r.maxX - 9, y: r.maxY - 11))
         }
-        let hint = NSAttributedString(string: "esc back to list", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.ink(0.3)])
-        hint.draw(at: NSPoint(x: bounds.maxX - hint.size().width - 14, y: 14))
         if scene.items.isEmpty, case .none = drag {
             let empty = NSAttributedString(string: "P to draw · R O A for shapes and arrows · T or double-click for text",
                                            attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.ink(0.3)])

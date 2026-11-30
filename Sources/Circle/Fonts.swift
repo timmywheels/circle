@@ -44,8 +44,9 @@ enum Fonts {
 
     private static func make(family: String, weight: String, size: CGFloat) -> NSFont {
         let f = family.lowercased()
-        if f == "system" || f == "sf pro" { return NSFont.systemFont(ofSize: size, weight: systemWeight(weight)) }
-        if f.isEmpty || f == "sf mono" || f == "mono" || f == "monospace" { return NSFont.monospacedSystemFont(ofSize: size, weight: systemWeight(weight)) }
+        // Empty (the default) is SF Pro now: proportional and easy to read. "mono" brings SF Mono back.
+        if f.isEmpty || f == "system" || f == "sf pro" { return NSFont.systemFont(ofSize: size, weight: systemWeight(weight)) }
+        if f == "sf mono" || f == "mono" || f == "monospace" { return NSFont.monospacedSystemFont(ofSize: size, weight: systemWeight(weight)) }
         if !family.isEmpty {
             if let members = NSFontManager.shared.availableMembers(ofFontFamily: family), !members.isEmpty {
                 // Pick the upright member whose weight is closest to the one asked for.

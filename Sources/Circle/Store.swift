@@ -23,6 +23,9 @@ final class Store {
     var syncState: SyncState = .local
     /// Show only one shape (⌥1 ⌥2 ⌥3). nil shows everything. Filtered views are flat.
     var filter: Kind? { didSet { rebuild() } }
+    /// Notes: every page (newest edit first) and folder (in order) in the open vault.
+    private(set) var pages: [Todo] = []
+    private(set) var folders: [Todo] = []
     /// Open items per shape, for the status line.
     private(set) var openCounts: [Kind: Int] = [:]
     /// Logbook view: everything completed before today, newest first.
@@ -106,7 +109,16 @@ final class Store {
     }
 
     private func rebuild() {
-        let live = byID.values.filter { !$0.deleted }
+        // Pages, folders and the sketches inside pages live in Notes, not the task tree.
+        let all = byID.values.filter { !$0.deleted }
+        var noteIDs = Set<String>(), pg: [Todo] = [], fd: [Todo] = []
+        for t in all where t.kind.isNotes {
+            noteIDs.insert(t.id)
+            if t.kind == .page { pg.append(t) } else { fd.append(t) }
+        }
+        pages = pg.sorted { $0.updatedAt > $1.updatedAt }
+        folders = fd.sorted { $0.sort != $1.sort ? $0.sort < $1.sort : $0.title < $1.title }
+        let live = all.filter { !noteIDs.contains($0.id) && !noteIDs.contains($0.parent) }
         var counts: [Kind: Int] = [:]
         var k: [String: [Todo]] = [:]
         for t in live {
@@ -170,6 +182,73 @@ final class Store {
     }
 
     func todo(_ id: String?) -> Todo? { id.flatMap { byID[$0] } }
+
+    // MARK: notes
+
+    /// A new, empty page (in a folder, or "" for none). Untouched empty pages are removed when left.
+    func newPage(folder: String) -> Todo {
+        let t = Todo(kind: .page, parent: folder, title: "", sort: 0, origin: device)
+        commit([t])
+        return t
+    }
+
+    /// Saves a page's markdown body; its title is the first line, for lists and agents.
+    func savePage(_ id: String, body: String) {
+        guard var t = byID[id], !t.deleted, t.notes != body else { return }
+        t.notes = body
+        t.title = Self.pageTitle(body)
+        commit([t.touched(by: device)])
+    }
+
+    static func pageTitle(_ body: String) -> String {
+        for raw in body.split(separator: "\n", omittingEmptySubsequences: true) {
+            var s = raw.trimmingCharacters(in: .whitespaces)
+            for p in ["- [ ] ", "- [x] ", "## ", "# ", "- "] where s.hasPrefix(p) { s.removeFirst(p.count); break }
+            if s.hasPrefix("![sketch]") { continue }
+            if !s.isEmpty { return String(s.prefix(200)) }
+        }
+        return ""
+    }
+
+    /// Deletes a page (or a folder: its pages move out to "no folder") and the sketches inside.
+    func deleteNote(_ id: String) {
+        guard let t = byID[id], !t.deleted else { return }
+        var changes: [Todo] = []
+        for c in byID.values where c.parent == id && !c.deleted {
+            var m = c
+            if t.kind == .folder && c.kind == .page { m.parent = "" } else { m.deleted = true }
+            changes.append(m.touched(by: device))
+        }
+        var gone = t; gone.deleted = true
+        changes.append(gone.touched(by: device))
+        commit(changes)
+    }
+
+    func movePage(_ id: String, to folder: String) {
+        guard var t = byID[id], t.kind == .page, t.parent != folder else { return }
+        t.parent = folder
+        commit([t.touched(by: device)])
+    }
+
+    func newFolder(_ name: String) -> Todo {
+        let sort = (folders.map(\.sort).max() ?? 0) + 1
+        let t = Todo(kind: .folder, parent: "", title: name, sort: sort, origin: device)
+        commit([t])
+        return t
+    }
+
+    func renameFolder(_ id: String, _ name: String) {
+        guard var t = byID[id], t.kind == .folder, !name.isEmpty, t.title != name else { return }
+        t.title = name
+        commit([t.touched(by: device)])
+    }
+
+    /// A sketch that lives inside a page (the page's body points at it).
+    func newSketch(in page: String) -> Todo {
+        let t = Todo(kind: .sketch, parent: page, title: "", sort: 0, origin: device)
+        commit([t])
+        return t
+    }
     func children(_ id: String) -> [Todo] { kids[id] ?? [] }
     func hasChildren(_ id: String) -> Bool { !(kids[id] ?? []).isEmpty }
 

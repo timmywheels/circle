@@ -1,7 +1,8 @@
 // Local copy of the list: every row (tombstones too), which rows still need pushing, and the
 // server cursor. Persisted as JSON in SQLite-backed key/value storage.
 import Storage from "expo-sqlite/kv-store";
-import { Todo, isSection, newID, now, wins, isBlank } from "./model";
+import { Todo, isSection, newID, now, wins, isBlank, isNotesKind, isTaskKind } from "./model";
+import { pageTitle } from "./notedoc";
 import { randomBytes } from "./random";
 
 type Saved = { rows: Record<string, Todo>; dirty: string[]; cursor: number };
@@ -89,9 +90,10 @@ class Store implements SyncTarget {
 
   // MARK: reading
 
+  /** Children in the task list (notes, folders and the sketches inside notes live elsewhere). */
   kids(parent: string) {
     return Object.values(this.rows)
-      .filter((t) => !t.deleted && t.parent === parent)
+      .filter((t) => !t.deleted && t.parent === parent && !isNotesKind(t.kind) && this.rows[t.parent]?.kind !== "page")
       .sort((a, b) => a.sort - b.sort || a.id.localeCompare(b.id));
   }
 
@@ -123,7 +125,7 @@ class Store implements SyncTarget {
   }
 
   openCount() {
-    return Object.values(this.rows).filter((t) => !t.deleted && !t.done && t.kind !== "note" && t.kind !== "sketch" && !isSection(t) && !isBlank(t)).length;
+    return Object.values(this.rows).filter((t) => !t.deleted && !t.done && isTaskKind(t.kind) && !isNotesKind(this.rows[t.parent]?.kind ?? "todo") && !isSection(t) && !isBlank(t)).length;
   }
 
   // MARK: edits
@@ -169,6 +171,47 @@ class Store implements SyncTarget {
     const all = [id];
     for (let i = 0; i < all.length; i++) all.push(...this.kids(all[i]).map((k) => k.id));
     for (const x of all) { const t = this.rows[x]; if (t) this.commit({ ...t, deleted: true }); }
+  }
+
+  // MARK: notes
+
+  pages(folder?: string) {
+    return Object.values(this.rows)
+      .filter((t) => !t.deleted && t.kind === "page" && (folder === undefined || t.parent === folder))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  folders() {
+    return Object.values(this.rows).filter((t) => !t.deleted && t.kind === "folder")
+      .sort((a, b) => a.sort - b.sort || a.title.localeCompare(b.title));
+  }
+
+  newPage(folder: string): Todo {
+    const t: Todo = {
+      id: newID(randomBytes), kind: "page", parent: folder, title: "", notes: "", done: false,
+      sort: 0, createdAt: Date.now(), updatedAt: 0, deleted: false, origin: this.origin,
+      doneAt: 0, remindAt: 0, repeatRule: "",
+    };
+    this.commit(t);
+    return t;
+  }
+
+  savePage(id: string, body: string) {
+    const t = this.rows[id];
+    if (!t || t.deleted || t.notes === body) return;
+    this.commit({ ...t, notes: body, title: pageTitle(body) });
+  }
+
+  movePage(id: string, folder: string) {
+    const t = this.rows[id];
+    if (t && t.parent !== folder) this.commit({ ...t, parent: folder });
+  }
+
+  /** Deletes a note and the sketches inside it. */
+  deletePage(id: string) {
+    for (const c of Object.values(this.rows)) if (c.parent === id && !c.deleted) this.commit({ ...c, deleted: true });
+    const t = this.rows[id];
+    if (t && !t.deleted) this.commit({ ...t, deleted: true });
   }
 
   toggleFold(id: string) {

@@ -1,7 +1,11 @@
 // The same todo the Mac app stores. Merge rule: last writer wins on (updatedAt, origin).
 // "note" is a plain-text line: no shape, never done, not counted.
 // "sketch" is a drawing (its strokes are JSON in notes); the phone shows it but can't draw yet.
-export type Kind = "todo" | "agent" | "wait" | "note" | "sketch";
+export type Kind = "todo" | "agent" | "wait" | "note" | "sketch" | "page" | "folder";
+
+/** Pages and folders belong to Notes, not the task list. */
+export const isNotesKind = (k: Kind) => k === "page" || k === "folder";
+export const isTaskKind = (k: Kind) => k === "todo" || k === "agent" || k === "wait";
 
 export type Todo = {
   id: string; kind: Kind; parent: string; title: string; notes: string; done: boolean;

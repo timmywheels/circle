@@ -47,13 +47,10 @@ struct RootView: View {
                                    startPoint: .top, endPoint: .bottom)
                         .frame(height: 34).allowsHitTesting(false)
                 }
-                .overlay {
-                    if let id = app.canvasID { CanvasHost(id: id, app: app).id(id) }
-                }
             Rectangle().fill(Theme.line).frame(height: 1)
             StatusLine()
         }
-        Group {
+        let tasksArea = Group {
             if compact {
                 if let id = panelID { AgentPanel(todoID: id, focus: $focus) } else { listColumn }
             } else {
@@ -64,6 +61,40 @@ struct RootView: View {
                         AgentPanel(todoID: id, focus: $focus)
                             .frame(width: app.clampedPanelWidth)
                     }
+                }
+            }
+        }
+        let sidebar = app.sidebarVisible
+        // Narrow: the list or the open note, one at a time (like Notes on a phone).
+        let narrow = app.windowWidth - (sidebar ? 211 : 0) < 560
+        HStack(spacing: 0) {
+            if sidebar {
+                NotesSidebar().frame(width: 210)
+                Rectangle().fill(Theme.line).frame(width: 1)
+            }
+            if app.place == .tasks {
+                tasksArea
+            } else if narrow {
+                if app.noteID != nil, app.store.todo(app.noteID) != nil {
+                    NoteEditorPane(back: true, leftmost: !sidebar)
+                } else {
+                    NoteListPane(leftmost: !sidebar)
+                }
+            } else {
+                NoteListPane(leftmost: !sidebar).frame(width: 280)
+                Rectangle().fill(Theme.line).frame(width: 1)
+                NoteEditorPane(back: false, leftmost: false)
+            }
+        }
+        .overlay {
+            if let id = app.canvasID {
+                ZStack(alignment: .topTrailing) {
+                    CanvasHost(id: id, app: app).id(id)
+                    Button { app.closeCanvas() } label: {
+                        Text("Done").font(.system(size: 14, weight: .semibold)).padding(.horizontal, 10)
+                    }
+                    .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.large)
+                    .padding(.top, 8).padding(.trailing, 12)
                 }
             }
         }

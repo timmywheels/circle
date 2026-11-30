@@ -15,7 +15,7 @@ struct CircleApp: App {
                 .frame(minWidth: 300, minHeight: 220)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 640, height: 640)
+        .defaultSize(width: 1040, height: 700)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { Updater.shared.check() }
@@ -26,11 +26,35 @@ struct CircleApp: App {
                 Button("Sync & Account…") { app.accountOpen = true }
             }
             CommandGroup(replacing: .newItem) {
-                Button("New Todo") { app.focusInput(top: true) }.keyboardShortcut("n")
-                Button("New Section") { app.newSection() }.keyboardShortcut("n", modifiers: [.command, .shift])
-                // ⌘L itself is handled by the list (it works on a whole selection); this is the menu twin.
-                Button("Toggle Note / Todo   ⌘L") { if let b = app.buffer { b.perform(.toggleType) } else { app.perform(.toggleType) } }
-                Button("Sketch   ⌘E") { app.buffer?.perform(.sketch) }
+                if app.place == .tasks {
+                    Button("New Todo") { app.focusInput(top: true) }.keyboardShortcut("n")
+                    Button("New Section") { app.newSection() }.keyboardShortcut("n", modifiers: [.command, .shift])
+                    // ⌘L itself is handled by the list (it works on a whole selection); this is the menu twin.
+                    Button("Toggle Note / Todo   ⌘L") { if let b = app.buffer { b.perform(.toggleType) } else { app.perform(.toggleType) } }
+                    Button("Sketch   ⌘E") { app.buffer?.perform(.sketch) }
+                } else {
+                    Button("New Note") { app.newNote() }.keyboardShortcut("n")
+                    Button("New Folder…") { app.newFolderPrompt() }.keyboardShortcut("n", modifiers: [.command, .shift])
+                    Button("Delete Note") { if let id = app.noteID { app.deleteNote(id) } }.disabled(app.noteID == nil)
+                }
+            }
+            CommandMenu("Format") {
+                let notes = app.place != .tasks && app.noteID != nil
+                Button("Heading") { app.noteEditor?.toggle(.h1) }.keyboardShortcut("h", modifiers: [.command, .shift]).disabled(!notes)
+                Button("Subheading") { app.noteEditor?.toggle(.h2) }.keyboardShortcut("j", modifiers: [.command, .shift]).disabled(!notes)
+                Divider()
+                Button("Checklist") { app.noteEditor?.toggle(.check) }.keyboardShortcut("l", modifiers: [.command, .shift]).disabled(!notes)
+                Button("Mark as Checked") { app.noteEditor?.toggleChecked() }.keyboardShortcut("u", modifiers: [.command, .shift]).disabled(!notes)
+                Button("Bulleted List") { app.noteEditor?.toggle(.bullet) }.keyboardShortcut("7", modifiers: [.command, .shift]).disabled(!notes)
+                Divider()
+                Button("Insert Sketch") { app.noteEditor?.insertSketch() }.keyboardShortcut("e").disabled(!notes)
+            }
+            CommandGroup(before: .sidebar) {
+                Button(app.sidebarShown ? "Hide Sidebar" : "Show Sidebar") { app.sidebarShown.toggle() }
+                    .keyboardShortcut("s", modifiers: [.command, .option])
+                Button("Notes") { app.go(.all) }
+                Button("Tasks") { app.go(.tasks) }
+                Divider()
             }
             CommandGroup(before: .toolbar) {
                 Button("Bigger") { Settings.shared.zoom(1) }.keyboardShortcut("=")
@@ -140,6 +164,113 @@ final class AppModel {
     /// The sketch open as a canvas over the list, if any.
     var canvasID: String?
 
+    // MARK: notes
+
+    enum Place: Hashable { case all, folder(String), tasks }
+    /// What the main area shows: notes (all, or one folder) or the task list.
+    var place: Place = AppModel.savedPlace() { didSet { UserDefaults.standard.set(Self.encode(place), forKey: "place") } }
+    var noteID: String? = UserDefaults.standard.string(forKey: "noteID") { didSet { UserDefaults.standard.set(noteID, forKey: "noteID") } }
+    var noteQuery = ""
+    var sidebarShown = true
+    var noteFocusToken = 0
+    @ObservationIgnored weak var noteEditor: NoteEditorController?
+
+    private static func encode(_ p: Place) -> String {
+        switch p { case .all: return "all"; case .tasks: return "tasks"; case .folder(let f): return "folder:" + f }
+    }
+    private static func savedPlace() -> Place {
+        let s = UserDefaults.standard.string(forKey: "place") ?? "all"
+        if s == "tasks" { return .tasks }
+        if s.hasPrefix("folder:") { return .folder(String(s.dropFirst(7))) }
+        return .all
+    }
+
+    /// The sidebar shows when asked for and there's room (narrow windows hide it).
+    var sidebarVisible: Bool { sidebarShown && windowWidth >= 640 }
+
+    var placeTitle: String {
+        switch place {
+        case .all: return "All Notes"
+        case .tasks: return "Tasks"
+        case .folder(let f): return store.todo(f)?.title ?? "Folder"
+        }
+    }
+
+    /// The notes in view (place and search), grouped by when they were last edited.
+    var noteGroups: [(String, [Todo])] {
+        var ps = store.pages
+        if case .folder(let f) = place { ps = ps.filter { $0.parent == f } }
+        let q = noteQuery.trimmingCharacters(in: .whitespaces).lowercased()
+        if !q.isEmpty { ps = ps.filter { $0.title.lowercased().contains(q) || $0.notes.lowercased().contains(q) } }
+        var out: [(String, [Todo])] = []
+        for p in ps {
+            let g = NoteFormat.group(p.updatedAt)
+            if out.last?.0 == g { out[out.count - 1].1.append(p) } else { out.append((g, [p])) }
+        }
+        return out
+    }
+
+    func go(_ p: Place) {
+        noteEditor?.flush()
+        if p == .tasks { dropIfEmpty(noteID) }
+        place = p
+        if case .folder(let f) = p, let n = store.todo(noteID), n.parent != f { noteID = nil }
+        if p == .tasks { focusList() }
+    }
+
+    func newNote() {
+        noteEditor?.flush()
+        dropIfEmpty(noteID)
+        if place == .tasks { place = .all }
+        var folder = ""
+        if case .folder(let f) = place { folder = f }
+        noteQuery = ""
+        let t = store.newPage(folder: folder)
+        noteID = t.id
+        noteFocusToken &+= 1
+    }
+
+    func openNote(_ id: String?) {
+        guard id != noteID else { return }
+        noteEditor?.flush()
+        dropIfEmpty(noteID)
+        noteID = id
+    }
+
+    /// A note left empty goes away, like a new note you never typed into.
+    private func dropIfEmpty(_ id: String?) {
+        guard let id, let t = store.todo(id), t.kind == .page, !t.deleted,
+              t.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        store.deleteNote(id)
+    }
+
+    func deleteNote(_ id: String) {
+        noteEditor?.flush()
+        // Select the neighbor so the list keeps its place.
+        let flat = noteGroups.flatMap(\.1)
+        let next = flat.firstIndex { $0.id == id }.flatMap { i in i + 1 < flat.count ? flat[i + 1].id : (i > 0 ? flat[i - 1].id : nil) }
+        store.deleteNote(id)
+        if noteID == id { noteID = next }
+    }
+
+    func newFolderPrompt() {
+        guard let name = ask("New folder", detail: nil, value: "")?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return }
+        let f = store.newFolder(name)
+        go(.folder(f.id))
+    }
+
+    func renameFolderPrompt(_ id: String) {
+        guard let f = store.todo(id),
+              let name = ask("Rename folder", detail: nil, value: f.title)?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return }
+        store.renameFolder(id, name)
+    }
+
+    func deleteFolderPrompt(_ id: String) {
+        guard let f = store.todo(id), confirm("Delete \"\(f.title)\"?", "Its notes stay, in All Notes.", button: "Delete") else { return }
+        store.deleteNote(id)
+        if place == .folder(id) { place = .all }
+    }
+
     func openCanvas(_ id: String) {
         guard store.todo(id)?.kind == .sketch else { return }
         panelOpen = false; paletteOpen = false
@@ -149,7 +280,11 @@ final class AppModel {
     func closeCanvas() {
         guard let id = canvasID else { return }
         canvasID = nil
-        moveCaret(to: id, column: nil)
+        if let p = store.todo(store.todo(id)?.parent), p.kind == .page {
+            noteFocusToken &+= 1
+        } else {
+            moveCaret(to: id, column: nil)
+        }
     }
     static let shared = AppModel()
 
@@ -259,7 +394,9 @@ final class AppModel {
             if id.isEmpty { accountOpen = true } else { unlockVault(id) }
             return
         }
-        panelOpen = false; paletteOpen = false; history = []
+        noteEditor?.flush()
+        panelOpen = false; paletteOpen = false; history = []; noteID = nil; noteQuery = ""
+        if case .folder = place { place = .all }
         store.switchVault(id)
         sync.reload()
         reminders?.sync(store.allLive)

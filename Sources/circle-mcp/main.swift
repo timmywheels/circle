@@ -210,6 +210,19 @@ let tools: [[String: Any]] = [
         "kind": ["type": "string", "enum": ["todo", "agent", "wait", "note"], "description": "Change the type; note turns a todo into plain text and back"],
         "parent": ["type": "string", "description": "Nest under this todo id, or \"\" for top level"],
         "remind": ["type": "string", "description": "Reminder in plain words, or \"none\" to clear"]]]],
+    ["name": "list_notes",
+     "description": "List the user's notes (newest first) with id, folder, title and when they were last edited. Optional text search over titles and bodies.",
+     "inputSchema": ["type": "object", "properties": [
+        "query": ["type": "string", "description": "Case-insensitive text to search for"],
+        "folder": ["type": "string", "description": "Only notes in this folder (name or id)"]]]],
+    ["name": "read_note",
+     "description": "Read one note as markdown. Checklists are \"- [ ] \" / \"- [x] \", sketches appear as a description of their shapes and arrows.",
+     "inputSchema": ["type": "object", "required": ["id"], "properties": ["id": ["type": "string", "description": "Note id (a unique prefix works)"]]]],
+    ["name": "write_note",
+     "description": "Create a note, or replace an existing note's body. The body is markdown; its first line is the note's title. Use \"- [ ] \" for checklist items. Pass id to update (the whole body is replaced), or omit it to create.",
+     "inputSchema": ["type": "object", "required": ["body"], "properties": [
+        "id": ["type": "string"], "body": ["type": "string"],
+        "folder": ["type": "string", "description": "Folder name or id for a new note (created if it doesn't exist)"]]]],
     ["name": "add_lines",
      "description": "Add several lines at once, written as markdown: \"- [ ] x\" is a todo (\"- [x]\" done), \"# x\" a section heading, anything else a plain-text note. Indent with two spaces to nest. Goes at the top, or at the end of `parent`'s children.",
      "inputSchema": ["type": "object", "required": ["markdown"], "properties": [
@@ -233,7 +246,9 @@ func call(_ name: String, _ a: [String: Any]) throws -> [String: Any] {
         let includeDone = a["include_done"] as? Bool ?? false
         let q = (a["query"] as? String)?.lowercased()
         let kind = (a["kind"] as? String).flatMap(Kind.init(rawValue:))
-        var items = try repo.all(includeDeleted: false).filter { !$0.title.trimmingCharacters(in: .whitespaces).isEmpty && (includeDone || !$0.done) && (kind == nil || $0.kind == kind) }
+        let everything = try repo.all(includeDeleted: false)
+        let noteIDs = Set(everything.filter { $0.kind.isNotes }.map(\.id))
+        var items = everything.filter { !$0.kind.isNotes && !noteIDs.contains($0.parent) && !$0.title.trimmingCharacters(in: .whitespaces).isEmpty && (includeDone || !$0.done) && (kind == nil || $0.kind == kind) }
         if let q, !q.isEmpty { items = items.filter { $0.title.lowercased().contains(q) || $0.notes.lowercased().contains(q) } }
         // Render as an indented tree (children under their parent).
         let ids = Set(items.map(\.id))
@@ -268,6 +283,59 @@ func call(_ name: String, _ a: [String: Any]) throws -> [String: Any] {
         }
         try repo.saveLocal(t)
         return text("Added: " + line(t))
+    case "list_notes":
+        let all = try repo.all(includeDeleted: false)
+        let folders = Dictionary(uniqueKeysWithValues: all.filter { $0.kind == .folder }.map { ($0.id, $0.title) })
+        var pages = all.filter { $0.kind == .page }.sorted { $0.updatedAt > $1.updatedAt }
+        if let f = (a["folder"] as? String)?.lowercased(), !f.isEmpty {
+            pages = pages.filter { $0.parent.hasPrefix(f) || (folders[$0.parent]?.lowercased() == f) }
+        }
+        if let q = (a["query"] as? String)?.lowercased(), !q.isEmpty {
+            pages = pages.filter { $0.title.lowercased().contains(q) || $0.notes.lowercased().contains(q) }
+        }
+        let fmt = ISO8601DateFormatter()
+        let out = pages.map { p in
+            "\(p.id)  \(p.title.isEmpty ? "(untitled)" : p.title)  [\(folders[p.parent] ?? "no folder")]  edited \(fmt.string(from: Date(timeIntervalSince1970: Double(p.updatedAt) / 1000)))"
+        }
+        return text(out.isEmpty ? "No notes." : out.joined(separator: "\n"))
+    case "read_note":
+        guard let id = a["id"] as? String, let p = try repo.find(id), p.kind == .page else {
+            return text("No unique note matches id \((a["id"] as? String) ?? "")", error: true)
+        }
+        // Sketches in words, so the agent can follow them.
+        var lines: [String] = []
+        for l in p.notes.components(separatedBy: "\n") {
+            if l.hasPrefix("![sketch](sketch:"), let end = l.firstIndex(of: ")") {
+                let sid = String(l[l.index(l.startIndex, offsetBy: 17)..<end])
+                let sk = try repo.find(sid)
+                lines.append("[" + describeSketch(sk?.notes ?? "") + "]")
+            } else { lines.append(l) }
+        }
+        return text(lines.joined(separator: "\n"))
+    case "write_note":
+        guard let body = a["body"] as? String else { return text("body is required", error: true) }
+        let title = body.split(separator: "\n").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        if let id = a["id"] as? String, !id.isEmpty {
+            guard var p = try repo.find(id), p.kind == .page else { return text("No unique note matches id \(id)", error: true) }
+            p.notes = body; p.title = String(title.prefix(200))
+            p = p.touched(by: origin)
+            try repo.saveLocal(p)
+            return text("Updated note \(p.id): \(p.title)")
+        }
+        var parent = ""
+        if let f = a["folder"] as? String, !f.isEmpty {
+            let all = try repo.all(includeDeleted: false)
+            if let hit = all.first(where: { $0.kind == .folder && ($0.id.hasPrefix(f) || $0.title.lowercased() == f.lowercased()) }) {
+                parent = hit.id
+            } else {
+                let folder = Todo(kind: .folder, parent: "", title: f, sort: (all.filter { $0.kind == .folder }.map(\.sort).max() ?? 0) + 1, origin: origin)
+                try repo.saveLocal(folder)
+                parent = folder.id
+            }
+        }
+        let p = Todo(kind: .page, parent: parent, title: String(title.prefix(200)), notes: body, sort: 0, origin: origin)
+        try repo.saveLocal(p)
+        return text("Created note \(p.id): \(p.title)")
     case "add_lines":
         guard let md = a["markdown"] as? String, !md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return text("markdown is required", error: true)
